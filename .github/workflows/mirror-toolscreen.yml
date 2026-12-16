@@ -279,6 +279,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.github.outputs.tag }}
+          GITEE_UPLOAD_BINARIES: ${{ vars.GITEE_UPLOAD_BINARIES }}
         run: |
           set -euo pipefail
           if [ -z "${TAG}" ]; then
@@ -288,7 +289,12 @@ jobs:
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json name,body > fork-release.json
           rm -rf gitee-assets
           mkdir -p gitee-assets
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir gitee-assets
+          if [ "${GITEE_UPLOAD_BINARIES}" = "true" ]; then
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir gitee-assets
+          else
+            echo "Gitee installer uploads are paused; downloading only latest.json."
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern latest.json --dir gitee-assets
+          fi
           ls -l gitee-assets
 
       - name: Mirror Gitee release and assets
