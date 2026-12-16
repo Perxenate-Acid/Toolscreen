@@ -245,23 +245,9 @@ jobs:
       - name: Wait for GitHub mirror to settle
         run: sleep 120
 
-      - name: Checkout fork
-        uses: actions/checkout@v4
-        with:
-          ref: main
-          fetch-depth: 0
-          persist-credentials: true
-
-      - name: Refresh GitHub refs
-        run: |
-          set -euo pipefail
-          git fetch --no-tags --prune origin '+refs/heads/*:refs/remotes/origin/*'
-          git fetch --force --tags origin
-
-      - name: Mirror branches and tags to Gitee
+      - name: Ensure Gitee repository has an initial commit
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
-          GIT_TERMINAL_PROMPT: "0"
         run: |
           set -euo pipefail
           api="https://gitee.com/api/v5"
@@ -269,41 +255,25 @@ jobs:
           curl_gitee() {
             curl -fsS --connect-timeout 15 --max-time 60 --retry 3 --retry-delay 5 "$@"
           }
-          git remote add gitee "https://gitee.com/${GITEE_USER}/${GITEE_REPO}.git"
-          export GITEE_USERNAME="${GITEE_USER}"
-          git_gitee() {
-            git -c credential.helper= \
-              -c credential.helper='!f() { printf "username=%s\n" "$GITEE_USERNAME"; printf "password=%s\n" "$GITEE_TOKEN"; }; f' \
-              -c http.version=HTTP/1.1 \
-              -c http.postBuffer=524288000 \
-              -c http.lowSpeedLimit=1000 \
-              "$@"
-          }
-          retry_push() {
-            local label="$1"
-            shift
-            local attempt
-            for attempt in 1 2 3; do
-              echo "${label} (attempt ${attempt}/3)..."
-              if git_gitee push --progress "$@"; then
-                return 0
-              fi
-              if [ "${attempt}" -eq 3 ]; then
-                return 1
-              fi
-              sleep $((attempt * 15))
-            done
-          }
-          retry_push "Pushing branches to Gitee" --force gitee 'refs/remotes/origin/*:refs/heads/*'
-          if [ -n "$(git tag)" ]; then
-            retry_push "Pushing tags to Gitee" --force --tags gitee
+          branches_json="$(curl_gitee --get --data-urlencode "access_token=${GITEE_TOKEN}" "${repo_url}/branches")"
+          if [ "$(printf '%s' "${branches_json}" | jq 'length')" -eq 0 ]; then
+            content="$(printf '# Toolscreen release mirror\n\nRelease files for Toolscreen are mirrored here by GitHub Actions in Perxenate-Acid/Toolscreen.\n' | base64 -w0)"
+            jq -n --arg content "${content}" '{content: $content, message: "Initialize Toolscreen release mirror"}' > init-payload.json
+            curl_gitee -X POST "${repo_url}/contents/README.md?access_token=${GITEE_TOKEN}" \
+              -H "Content-Type: application/json" \
+              --data-binary @init-payload.json > /dev/null
           fi
-          echo "Updating the Gitee default branch to main..."
-          curl_gitee -X PATCH "${repo_url}?access_token=${GITEE_TOKEN}" \
-            -H "Content-Type: application/json" \
-            -d "$(jq -cn --arg name "${GITEE_REPO}" '{name: $name, default_branch: "main"}')" \
-            >/dev/null
-          retry_push "Pruning Gitee branches" --force --prune gitee 'refs/remotes/origin/*:refs/heads/*'
+          repo_json="$(curl_gitee --get --data-urlencode "access_token=${GITEE_TOKEN}" "${repo_url}")"
+          default_branch="$(printf '%s' "${repo_json}" | jq -r '.default_branch // empty')"
+          if [ -z "${default_branch}" ]; then
+            branches_json="$(curl_gitee --get --data-urlencode "access_token=${GITEE_TOKEN}" "${repo_url}/branches")"
+            default_branch="$(printf '%s' "${branches_json}" | jq -r '.[0].name // empty')"
+          fi
+          if [ -z "${default_branch}" ]; then
+            echo "::error::Gitee repository still has no branch after initialization"
+            exit 1
+          fi
+          echo "GITEE_DEFAULT_BRANCH=${default_branch}" >> "$GITHUB_ENV"
 
       - name: Download fork release metadata and assets
         env:
@@ -348,7 +318,7 @@ jobs:
               --data-urlencode "access_token=${GITEE_TOKEN}" \
               --data-urlencode "tag_name=${TAG}" \
               --data-urlencode "name=${release_name}" \
-              --data-urlencode "target_commitish=main" \
+              --data-urlencode "target_commitish=${GITEE_DEFAULT_BRANCH}" \
               --data-urlencode "body@fork-release-body.md" \
               > "${release_json}"
           elif [ "$status" != "200" ]; then
