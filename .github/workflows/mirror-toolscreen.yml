@@ -1,0 +1,357 @@
+name: Mirror Toolscreen release
+
+# GitHub Actions cannot be triggered by a release in a different repository.
+# Fallback: check upstream once a day at 16:35 Asia/Shanghai (08:35 UTC).
+on:
+  schedule:
+    - cron: "35 8 * * *"
+  workflow_dispatch:
+    inputs:
+      skip_gitee:
+        description: "Skip the Gitee mirror for this run"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mirror-toolscreen-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPOSITORY: jojoe77777/Toolscreen
+
+jobs:
+  github:
+    name: Mirror release to GitHub fork
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      tag: ${{ steps.upstream.outputs.tag }}
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Read latest upstream release
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${UPSTREAM_REPOSITORY}/releases/latest" > upstream-release.json
+          tag="$(jq -r '.tag_name // empty' upstream-release.json)"
+          if [ -z "$tag" ]; then
+            echo "::error::Upstream has no latest release"
+            exit 1
+          fi
+          jq -r '.assets[] | select(.state == "uploaded") | select(.name | test("^Toolscreen-.*\\.(jar|exe)$")) | [.name, (.size | tostring), (.digest // "")] | @tsv' upstream-release.json > upstream-assets.tsv
+          if [ ! -s upstream-assets.tsv ]; then
+            echo "::error::No Toolscreen installer assets found in the latest upstream release"
+            exit 1
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Mirror upstream tags
+        run: |
+          set -euo pipefail
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream "https://github.com/${UPSTREAM_REPOSITORY}.git"
+          git fetch --force --tags upstream
+          git push origin --tags
+
+      - name: Download and verify assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.upstream.outputs.tag }}
+        run: |
+          set -euo pipefail
+          rm -rf release-assets
+          mkdir -p release-assets
+          : > assets.jsonl
+          while IFS=$'\t' read -r name size digest; do
+            gh release download "$TAG" --repo "$UPSTREAM_REPOSITORY" --pattern "$name" --dir release-assets
+            actual_size="$(stat -c '%s' "release-assets/$name")"
+            if [ "$actual_size" != "$size" ]; then
+              echo "::error::Size mismatch for ${name}: expected ${size}, got ${actual_size}"
+              exit 1
+            fi
+            actual_sha="$(sha256sum "release-assets/$name" | cut -d' ' -f1)"
+            if [ -n "$digest" ]; then
+              expected_sha="${digest#sha256:}"
+              if [ "$actual_sha" != "$expected_sha" ]; then
+                echo "::error::SHA-256 mismatch for ${name}"
+                exit 1
+              fi
+            fi
+            jq -cn --arg name "$name" --argjson size "$actual_size" --arg sha "$actual_sha" \
+              '{name: $name, size: $size, sha256: $sha}' >> assets.jsonl
+          done < upstream-assets.tsv
+          jq -r '.body // ""' upstream-release.json > release-body.md
+          name="$(jq -r '.name // empty' upstream-release.json)"
+          if [ -z "$name" ]; then
+            name="$TAG"
+          fi
+          printf '%s\n' "$name" > release-name.txt
+          jq -n \
+            --arg tag "$TAG" \
+            --arg version "${TAG#v}" \
+            --arg name "$name" \
+            --arg published_at "$(jq -r '.published_at // ""' upstream-release.json)" \
+            --slurpfile assets assets.jsonl \
+            '{tag: $tag, version: $version, name: $name, published_at: $published_at, assets: $assets}' \
+            > release-assets/latest.json
+
+      - name: Ensure GitHub release exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.upstream.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists in the fork"
+            exit 0
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$(cat release-name.txt)" --notes-file release-body.md
+
+      - name: Upload missing release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.upstream.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | [.name, (.size | tostring)] | @tsv' > existing-assets.tsv
+          mapfile -t files < <(
+            for path in release-assets/*; do
+              base="${path##*/}"
+              size="$(stat -c '%s' "$path")"
+              if grep -Fqx -e "${base}"$'\t'"${size}" existing-assets.tsv; then
+                continue
+              fi
+              printf '%s\n' "$path"
+            done
+          )
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "All release assets are already present"
+            exit 0
+          fi
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${files[@]}"
+
+      - name: Keep scheduled workflow active
+        run: |
+          set -euo pipefail
+          last="$(git log -1 --format=%ct)"
+          now="$(date +%s)"
+          if [ $(( (now - last) / 86400 )) -lt 45 ]; then
+            exit 0
+          fi
+          mkdir -p .github
+          {
+            echo "This file keeps the release mirror scheduled workflow active."
+            echo "Last keepalive: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > .github/toolscreen-mirror-keepalive.txt
+          git add .github/toolscreen-mirror-keepalive.txt
+          git commit -m "chore: keep Toolscreen mirror workflow active [skip ci]"
+          git push origin HEAD:main
+
+  gitee:
+    name: Mirror release to Gitee
+    needs: github
+    if: ${{ inputs.skip_gitee != true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Validate Gitee token and repository
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GITEE_TOKEN}" ]; then
+            echo "::error::Missing repository secret GITEE_TOKEN. Create a Gitee personal access token with the projects and user_info permissions, then add it as the GITEE_TOKEN Actions secret."
+            exit 1
+          fi
+          api="https://gitee.com/api/v5"
+          curl_gitee() {
+            curl -fsS --connect-timeout 15 --max-time 60 --retry 3 --retry-delay 5 "$@"
+          }
+          if ! user_json="$(curl_gitee --get --data-urlencode "access_token=${GITEE_TOKEN}" "${api}/user")"; then
+            echo "::error::Could not query the Gitee API with GITEE_TOKEN. Check that the token is valid and has the projects and user_info permissions."
+            exit 1
+          fi
+          gitee_user="$(printf '%s' "${user_json}" | jq -r '.login // empty')"
+          if [ -z "${gitee_user}" ]; then
+            echo "::error::Could not resolve the Gitee account from GITEE_TOKEN. Make sure the token has the user_info permission."
+            exit 1
+          fi
+          repo_name="${GITHUB_REPOSITORY#*/}"
+          repo_url="${api}/repos/${gitee_user}/${repo_name}"
+          if ! repo_json="$(curl_gitee --get --data-urlencode "access_token=${GITEE_TOKEN}" "${repo_url}")"; then
+            echo "::error::Gitee repository ${gitee_user}/${repo_name} was not found. Create a public repository named ${repo_name} under your Gitee account, then rerun this workflow."
+            exit 1
+          fi
+          if [ "$(printf '%s' "${repo_json}" | jq -r '.private')" = "true" ]; then
+            echo "::error::Gitee repository ${gitee_user}/${repo_name} is private. Make it public in the Gitee repository settings, then rerun this workflow."
+            exit 1
+          fi
+          gitee_repo="$(printf '%s' "${repo_json}" | jq -r '.path // empty')"
+          if [ -z "${gitee_repo}" ]; then
+            gitee_repo="${repo_name}"
+          fi
+          echo "GITEE_USER=${gitee_user}" >> "$GITHUB_ENV"
+          echo "GITEE_REPO=${gitee_repo}" >> "$GITHUB_ENV"
+
+      - name: Wait for GitHub mirror to settle
+        run: sleep 120
+
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Refresh GitHub refs
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --prune origin '+refs/heads/*:refs/remotes/origin/*'
+          git fetch --force --tags origin
+
+      - name: Mirror branches and tags to Gitee
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          api="https://gitee.com/api/v5"
+          repo_url="${api}/repos/${GITEE_USER}/${GITEE_REPO}"
+          curl_gitee() {
+            curl -fsS --connect-timeout 15 --max-time 60 --retry 3 --retry-delay 5 "$@"
+          }
+          git remote add gitee "https://gitee.com/${GITEE_USER}/${GITEE_REPO}.git"
+          export GITEE_USERNAME="${GITEE_USER}"
+          git_gitee() {
+            git -c credential.helper= \
+              -c credential.helper='!f() { printf "username=%s\n" "$GITEE_USERNAME"; printf "password=%s\n" "$GITEE_TOKEN"; }; f' \
+              -c http.version=HTTP/1.1 \
+              -c http.postBuffer=524288000 \
+              -c http.lowSpeedLimit=1000 \
+              "$@"
+          }
+          retry_push() {
+            local label="$1"
+            shift
+            local attempt
+            for attempt in 1 2 3; do
+              echo "${label} (attempt ${attempt}/3)..."
+              if git_gitee push --progress "$@"; then
+                return 0
+              fi
+              if [ "${attempt}" -eq 3 ]; then
+                return 1
+              fi
+              sleep $((attempt * 15))
+            done
+          }
+          retry_push "Pushing branches to Gitee" --force gitee 'refs/remotes/origin/*:refs/heads/*'
+          if [ -n "$(git tag)" ]; then
+            retry_push "Pushing tags to Gitee" --force --tags gitee
+          fi
+          echo "Updating the Gitee default branch to main..."
+          curl_gitee -X PATCH "${repo_url}?access_token=${GITEE_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "$(jq -cn --arg name "${GITEE_REPO}" '{name: $name, default_branch: "main"}')" \
+            >/dev/null
+          retry_push "Pruning Gitee branches" --force --prune gitee 'refs/remotes/origin/*:refs/heads/*'
+
+      - name: Download fork release metadata and assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.github.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TAG}" ]; then
+            echo "::error::The GitHub job did not provide the release tag"
+            exit 1
+          fi
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json name,body > fork-release.json
+          rm -rf gitee-assets
+          mkdir -p gitee-assets
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir gitee-assets
+          ls -l gitee-assets
+
+      - name: Mirror Gitee release and assets
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          TAG: ${{ needs.github.outputs.tag }}
+        run: |
+          set -euo pipefail
+          api="https://gitee.com/api/v5"
+          repo_url="${api}/repos/${GITEE_USER}/${GITEE_REPO}"
+          curl_gitee() {
+            curl -fsS --connect-timeout 15 --max-time 60 --retry 3 --retry-delay 5 "$@"
+          }
+          tag_enc="$(jq -rn --arg s "${TAG}" '$s | @uri')"
+          release_json="gitee-release.json"
+          status="$(curl -sS --connect-timeout 15 --max-time 60 --retry 3 --retry-delay 5 \
+            -o "${release_json}" -w '%{http_code}' \
+            "${repo_url}/releases/tags/${tag_enc}?access_token=${GITEE_TOKEN}")"
+          if [ "$status" = "404" ]; then
+            release_name="$(jq -r '.name // empty' fork-release.json)"
+            if [ -z "${release_name}" ]; then
+              release_name="${TAG}"
+            fi
+            jq -r '.body // ""' fork-release.json > fork-release-body.md
+            curl -fsS --connect-timeout 15 --max-time 120 --retry 3 --retry-delay 5 \
+              -X POST "${repo_url}/releases" \
+              --data-urlencode "access_token=${GITEE_TOKEN}" \
+              --data-urlencode "tag_name=${TAG}" \
+              --data-urlencode "name=${release_name}" \
+              --data-urlencode "target_commitish=main" \
+              --data-urlencode "body@fork-release-body.md" \
+              > "${release_json}"
+          elif [ "$status" != "200" ]; then
+            echo "::error::Gitee release lookup failed with HTTP ${status}"
+            cat "${release_json}"
+            exit 1
+          fi
+          release_id="$(jq -r '.id // empty' "${release_json}")"
+          if [ -z "${release_id}" ]; then
+            echo "::error::Gitee release response did not contain an id"
+            cat "${release_json}"
+            exit 1
+          fi
+          echo "Gitee release id: ${release_id}"
+          curl_gitee --get --data-urlencode "access_token=${GITEE_TOKEN}" --data-urlencode "per_page=100" \
+            "${repo_url}/releases/${release_id}/attach_files" > gitee-attachments.json
+          mapfile -t expected < <(find gitee-assets -maxdepth 1 -type f -printf '%f\n' | sort)
+          for path in gitee-assets/*; do
+            [ -f "$path" ] || continue
+            name="${path##*/}"
+            if jq -e --arg name "$name" 'any(.[]; .name == $name)' gitee-attachments.json >/dev/null; then
+              continue
+            fi
+            echo "Uploading ${name} to Gitee..."
+            curl -fsS --connect-timeout 30 --max-time 1800 -X POST \
+              "${repo_url}/releases/${release_id}/attach_files" \
+              -F "access_token=${GITEE_TOKEN}" \
+              -F "file=@${path}" >/dev/null
+          done
+          curl_gitee --get --data-urlencode "access_token=${GITEE_TOKEN}" --data-urlencode "per_page=100" \
+            "${repo_url}/releases/${release_id}/attach_files" > gitee-attachments.json
+          for name in "${expected[@]}"; do
+            if ! jq -e --arg name "$name" 'any(.[]; .name == $name)' gitee-attachments.json >/dev/null; then
+              echo "::error::Gitee release is missing asset ${name}"
+              exit 1
+            fi
+          done
+          echo "Gitee release ${TAG} has all expected assets"
