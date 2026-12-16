@@ -31,11 +31,22 @@ jobs:
     outputs:
       tag: ${{ steps.upstream.outputs.tag }}
     steps:
+      - name: Validate GitHub mirror token
+        env:
+          MIRROR_GITHUB_TOKEN: ${{ secrets.MIRROR_GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MIRROR_GITHUB_TOKEN}" ]; then
+            echo "::error::Missing repository secret MIRROR_GITHUB_TOKEN. Create a GitHub token that can read and write this repository's contents and workflows, then add it as an Actions secret."
+            exit 1
+          fi
+
       - name: Checkout fork
         uses: actions/checkout@v4
         with:
           ref: main
           fetch-depth: 0
+          token: ${{ secrets.MIRROR_GITHUB_TOKEN }}
           persist-credentials: true
 
       - name: Configure Git
@@ -43,10 +54,22 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
+      - name: Sync upstream source
+        run: |
+          set -euo pipefail
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream "https://github.com/${UPSTREAM_REPOSITORY}.git"
+          git fetch --no-tags upstream main
+          git fetch --force --tags upstream
+          if ! git merge-base --is-ancestor upstream/main HEAD; then
+            git merge --no-edit -m "chore: sync upstream Toolscreen [skip ci]" upstream/main
+          fi
+          git push origin HEAD:main
+
       - name: Read latest upstream release
         id: upstream
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.MIRROR_GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           gh api "repos/${UPSTREAM_REPOSITORY}/releases/latest" > upstream-release.json
@@ -60,19 +83,17 @@ jobs:
             echo "::error::No Toolscreen installer assets found in the latest upstream release"
             exit 1
           fi
+          target_sha="$(git rev-list -n 1 "refs/tags/${tag}")"
+          if [ -z "$target_sha" ]; then
+            echo "::error::Could not resolve the upstream tag ${tag} to a commit"
+            exit 1
+          fi
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-
-      - name: Mirror upstream tags
-        run: |
-          set -euo pipefail
-          git remote remove upstream 2>/dev/null || true
-          git remote add upstream "https://github.com/${UPSTREAM_REPOSITORY}.git"
-          git fetch --force --tags upstream
-          git push origin --tags
+          echo "target_sha=${target_sha}" >> "$GITHUB_OUTPUT"
 
       - name: Download and verify assets
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.MIRROR_GITHUB_TOKEN }}
           TAG: ${{ steps.upstream.outputs.tag }}
         run: |
           set -euo pipefail
@@ -114,19 +135,20 @@ jobs:
 
       - name: Ensure GitHub release exists
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.MIRROR_GITHUB_TOKEN }}
           TAG: ${{ steps.upstream.outputs.tag }}
+          TARGET_SHA: ${{ steps.upstream.outputs.target_sha }}
         run: |
           set -euo pipefail
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release ${TAG} already exists in the fork"
             exit 0
           fi
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$(cat release-name.txt)" --notes-file release-body.md
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$TARGET_SHA" --title "$(cat release-name.txt)" --notes-file release-body.md
 
       - name: Upload missing release assets
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.MIRROR_GITHUB_TOKEN }}
           TAG: ${{ steps.upstream.outputs.tag }}
         run: |
           set -euo pipefail
@@ -167,7 +189,7 @@ jobs:
   gitee:
     name: Mirror release to Gitee
     needs: github
-    if: ${{ inputs.skip_gitee != true }}
+    if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.skip_gitee != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
