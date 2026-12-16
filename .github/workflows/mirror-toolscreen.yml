@@ -303,11 +303,27 @@ jobs:
             curl -fsS --connect-timeout 15 --max-time 60 --retry 3 --retry-delay 5 "$@"
           }
           tag_enc="$(jq -rn --arg s "${TAG}" '$s | @uri')"
+          tags_json="$(curl_gitee --get --data-urlencode "access_token=${GITEE_TOKEN}" --data-urlencode "per_page=100" "${repo_url}/tags")"
+          if ! printf '%s' "${tags_json}" | jq -e --arg tag "${TAG}" 'any(.[]; .name == $tag)' >/dev/null; then
+            tag_payload="$(jq -n --arg refs "${GITEE_DEFAULT_BRANCH}" --arg tag "${TAG}" '{refs: $refs, tag_name: $tag, tag_message: $tag}')"
+            curl_gitee -X POST "${repo_url}/tags?access_token=${GITEE_TOKEN}" \
+              -H "Content-Type: application/json" \
+              -d "${tag_payload}" >/dev/null
+          fi
           release_json="gitee-release.json"
           status="$(curl -sS --connect-timeout 15 --max-time 60 --retry 3 --retry-delay 5 \
             -o "${release_json}" -w '%{http_code}' \
             "${repo_url}/releases/tags/${tag_enc}?access_token=${GITEE_TOKEN}")"
-          if [ "$status" = "404" ]; then
+          if [ "$status" != "200" ] && [ "$status" != "404" ]; then
+            echo "::error::Gitee release lookup failed with HTTP ${status}"
+            cat "${release_json}"
+            exit 1
+          fi
+          release_id=""
+          if [ "$status" = "200" ]; then
+            release_id="$(jq -r '.id // empty' "${release_json}" 2>/dev/null || true)"
+          fi
+          if [ -z "${release_id}" ]; then
             release_name="$(jq -r '.name // empty' fork-release.json)"
             if [ -z "${release_name}" ]; then
               release_name="${TAG}"
@@ -321,12 +337,8 @@ jobs:
               --data-urlencode "target_commitish=${GITEE_DEFAULT_BRANCH}" \
               --data-urlencode "body@fork-release-body.md" \
               > "${release_json}"
-          elif [ "$status" != "200" ]; then
-            echo "::error::Gitee release lookup failed with HTTP ${status}"
-            cat "${release_json}"
-            exit 1
+            release_id="$(jq -r '.id // empty' "${release_json}" 2>/dev/null || true)"
           fi
-          release_id="$(jq -r '.id // empty' "${release_json}")"
           if [ -z "${release_id}" ]; then
             echo "::error::Gitee release response did not contain an id"
             cat "${release_json}"
