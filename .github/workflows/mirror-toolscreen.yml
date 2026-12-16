@@ -31,22 +31,32 @@ jobs:
     outputs:
       tag: ${{ steps.upstream.outputs.tag }}
     steps:
-      - name: Validate GitHub mirror token
+      - name: Check GitHub App configuration
         env:
-          MIRROR_GITHUB_TOKEN: ${{ secrets.MIRROR_GITHUB_TOKEN }}
+          APP_CLIENT_ID: ${{ vars.SYNC_APP_CLIENT_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
         run: |
           set -euo pipefail
-          if [ -z "${MIRROR_GITHUB_TOKEN}" ]; then
-            echo "::error::Missing repository secret MIRROR_GITHUB_TOKEN. Create a GitHub token that can read and write this repository's contents and workflows, then add it as an Actions secret."
+          if [ -z "${APP_CLIENT_ID}" ] || [ -z "${APP_PRIVATE_KEY}" ]; then
+            echo "::error::Missing GitHub App configuration. Add the repository variable SYNC_APP_CLIENT_ID and the Actions secret SYNC_APP_PRIVATE_KEY from the mirror GitHub App."
             exit 1
           fi
+
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.SYNC_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-workflows: write
 
       - name: Checkout fork
         uses: actions/checkout@v4
         with:
           ref: main
           fetch-depth: 0
-          token: ${{ secrets.MIRROR_GITHUB_TOKEN }}
+          token: ${{ steps.app-token.outputs.token }}
           persist-credentials: true
 
       - name: Configure Git
@@ -69,7 +79,7 @@ jobs:
       - name: Read latest upstream release
         id: upstream
         env:
-          GH_TOKEN: ${{ secrets.MIRROR_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -euo pipefail
           gh api "repos/${UPSTREAM_REPOSITORY}/releases/latest" > upstream-release.json
@@ -93,7 +103,7 @@ jobs:
 
       - name: Download and verify assets
         env:
-          GH_TOKEN: ${{ secrets.MIRROR_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           TAG: ${{ steps.upstream.outputs.tag }}
         run: |
           set -euo pipefail
@@ -135,7 +145,7 @@ jobs:
 
       - name: Ensure GitHub release exists
         env:
-          GH_TOKEN: ${{ secrets.MIRROR_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           TAG: ${{ steps.upstream.outputs.tag }}
           TARGET_SHA: ${{ steps.upstream.outputs.target_sha }}
         run: |
@@ -148,7 +158,7 @@ jobs:
 
       - name: Upload missing release assets
         env:
-          GH_TOKEN: ${{ secrets.MIRROR_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           TAG: ${{ steps.upstream.outputs.tag }}
         run: |
           set -euo pipefail
