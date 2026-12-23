@@ -462,8 +462,9 @@ set(TOOLSCREEN_LIBLOGGER_ARTIFACT_DLL_PATH "${TOOLSCREEN_ARTIFACT_ROOT}/$<CONFIG
 set(TOOLSCREEN_LIBLOGGER_ARTIFACT_PDB_PATH "${TOOLSCREEN_ARTIFACT_ROOT}/$<CONFIG>/${TOOLSCREEN_LIBLOGGER_BASENAME}.pdb")
 set(TOOLSCREEN_LIBLOGGER_BUILD_DEPENDENCY "")
 
+set(TOOLSCREEN_DEFAULT_LIBLOGGER_DLL_PATH "${CMAKE_CURRENT_SOURCE_DIR}/out/prebuilt-liblogger/${TOOLSCREEN_LIBLOGGER_BASENAME}.dll")
 if(NOT TOOLSCREEN_PREBUILT_LIBLOGGER_DLL_PATH)
-    set(TOOLSCREEN_PREBUILT_LIBLOGGER_DLL_PATH "${CMAKE_CURRENT_SOURCE_DIR}/out/prebuilt-liblogger/${TOOLSCREEN_LIBLOGGER_BASENAME}.dll")
+    set(TOOLSCREEN_PREBUILT_LIBLOGGER_DLL_PATH "${TOOLSCREEN_DEFAULT_LIBLOGGER_DLL_PATH}")
 endif()
 
 if(NOT TOOLSCREEN_PREBUILT_LIBLOGGER_PDB_PATH)
@@ -477,11 +478,19 @@ else()
     get_filename_component(TOOLSCREEN_PREBUILT_LIBLOGGER_DLL_PATH "${TOOLSCREEN_PREBUILT_LIBLOGGER_DLL_PATH}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
     get_filename_component(TOOLSCREEN_PREBUILT_LIBLOGGER_PDB_PATH "${TOOLSCREEN_PREBUILT_LIBLOGGER_PDB_PATH}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
     get_filename_component(TOOLSCREEN_PREBUILT_LIBLOGGER_DIR "${TOOLSCREEN_PREBUILT_LIBLOGGER_DLL_PATH}" DIRECTORY)
+
+    # A DLL supplied from outside the download folder is staged as it is, not replaced by the released one.
+    set(TOOLSCREEN_USE_SUPPLIED_LIBLOGGER ON)
+    string(TOLOWER "${TOOLSCREEN_PREBUILT_LIBLOGGER_DLL_PATH}" TOOLSCREEN_LIBLOGGER_PATH_LOWER)
+    string(TOLOWER "${TOOLSCREEN_DEFAULT_LIBLOGGER_DLL_PATH}" TOOLSCREEN_DEFAULT_LIBLOGGER_PATH_LOWER)
+    if(TOOLSCREEN_LIBLOGGER_PATH_LOWER STREQUAL TOOLSCREEN_DEFAULT_LIBLOGGER_PATH_LOWER)
+        set(TOOLSCREEN_USE_SUPPLIED_LIBLOGGER OFF)
+    endif()
     get_filename_component(TOOLSCREEN_FETCH_LIBLOGGER_SCRIPT_PATH "${CMAKE_CURRENT_SOURCE_DIR}/scripts/fetch_signed_liblogger.ps1" ABSOLUTE)
 
     file(GENERATE
         OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/cmake/stage_prebuilt_liblogger_$<CONFIG>.cmake"
-            CONTENT "set(SOURCE_DLL \"${TOOLSCREEN_PREBUILT_LIBLOGGER_DLL_PATH}\")\nset(SOURCE_PDB \"${TOOLSCREEN_PREBUILT_LIBLOGGER_PDB_PATH}\")\nset(SOURCE_DIR \"${TOOLSCREEN_PREBUILT_LIBLOGGER_DIR}\")\nset(FETCH_SCRIPT \"${TOOLSCREEN_FETCH_LIBLOGGER_SCRIPT_PATH}\")\nset(DEST_DLL \"${TOOLSCREEN_LIBLOGGER_ARTIFACT_DLL_PATH}\")\nset(DEST_PDB \"${TOOLSCREEN_LIBLOGGER_ARTIFACT_PDB_PATH}\")\nset(STAGE_PDB \"${TOOLSCREEN_STAGE_LIBLOGGER_PDB}\")\nget_filename_component(DEST_DIR \"\${DEST_DLL}\" DIRECTORY)\nfile(MAKE_DIRECTORY \"\${DEST_DIR}\")\nif(NOT EXISTS \"\${FETCH_SCRIPT}\")\n  message(FATAL_ERROR \"Missing liblogger fetch script at '\${FETCH_SCRIPT}'\")\nendif()\nexecute_process(COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File \"\${FETCH_SCRIPT}\" -DestinationDirectory \"\${SOURCE_DIR}\" RESULT_VARIABLE FETCH_RESULT)\nif(NOT FETCH_RESULT EQUAL 0)\n  message(FATAL_ERROR \"Failed to download signed liblogger artifacts into '\${SOURCE_DIR}'\")\nendif()\nif(NOT EXISTS \"\${SOURCE_DLL}\")\n  message(FATAL_ERROR \"Expected prebuilt liblogger DLL at '\${SOURCE_DLL}'\")\nendif()\nexecute_process(COMMAND \"${CMAKE_COMMAND}\" -E copy_if_different \"\${SOURCE_DLL}\" \"\${DEST_DLL}\" RESULT_VARIABLE COPY_DLL_RESULT)\nif(NOT COPY_DLL_RESULT EQUAL 0)\n  message(FATAL_ERROR \"Failed to stage prebuilt liblogger DLL from '\${SOURCE_DLL}' to '\${DEST_DLL}'\")\nendif()\nif(STAGE_PDB)\n  if(NOT EXISTS \"\${SOURCE_PDB}\")\n    message(FATAL_ERROR \"Expected prebuilt liblogger PDB at '\${SOURCE_PDB}'\")\n  endif()\n  execute_process(COMMAND \"${CMAKE_COMMAND}\" -E copy_if_different \"\${SOURCE_PDB}\" \"\${DEST_PDB}\" RESULT_VARIABLE COPY_PDB_RESULT)\n  if(NOT COPY_PDB_RESULT EQUAL 0)\n    message(FATAL_ERROR \"Failed to stage prebuilt liblogger PDB from '\${SOURCE_PDB}' to '\${DEST_PDB}'\")\n  endif()\nendif()\n"
+            CONTENT "set(SOURCE_DLL \"${TOOLSCREEN_PREBUILT_LIBLOGGER_DLL_PATH}\")\nset(SOURCE_PDB \"${TOOLSCREEN_PREBUILT_LIBLOGGER_PDB_PATH}\")\nset(SOURCE_DIR \"${TOOLSCREEN_PREBUILT_LIBLOGGER_DIR}\")\nset(FETCH_SCRIPT \"${TOOLSCREEN_FETCH_LIBLOGGER_SCRIPT_PATH}\")\nset(DEST_DLL \"${TOOLSCREEN_LIBLOGGER_ARTIFACT_DLL_PATH}\")\nset(DEST_PDB \"${TOOLSCREEN_LIBLOGGER_ARTIFACT_PDB_PATH}\")\nset(STAGE_PDB \"${TOOLSCREEN_STAGE_LIBLOGGER_PDB}\")\nset(USE_SUPPLIED_DLL \"${TOOLSCREEN_USE_SUPPLIED_LIBLOGGER}\")\nget_filename_component(DEST_DIR \"\${DEST_DLL}\" DIRECTORY)\nfile(MAKE_DIRECTORY \"\${DEST_DIR}\")\nif(NOT EXISTS \"\${FETCH_SCRIPT}\")\n  message(FATAL_ERROR \"Missing liblogger fetch script at '\${FETCH_SCRIPT}'\")\nendif()\nif(NOT USE_SUPPLIED_DLL OR NOT EXISTS \"\${SOURCE_DLL}\")\n  execute_process(COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File \"\${FETCH_SCRIPT}\" -DestinationDirectory \"\${SOURCE_DIR}\" RESULT_VARIABLE FETCH_RESULT)\n  if(NOT FETCH_RESULT EQUAL 0)\n    if(NOT EXISTS \"\${SOURCE_DLL}\")\n      message(FATAL_ERROR \"Failed to download signed liblogger artifacts into '\${SOURCE_DIR}'\")\n    endif()\n    message(WARNING \"Failed to download signed liblogger artifacts. Using the existing '\${SOURCE_DLL}', which may be out of date.\")\n  endif()\nendif()\nif(NOT EXISTS \"\${SOURCE_DLL}\")\n  message(FATAL_ERROR \"Expected prebuilt liblogger DLL at '\${SOURCE_DLL}'\")\nendif()\nexecute_process(COMMAND \"${CMAKE_COMMAND}\" -E copy_if_different \"\${SOURCE_DLL}\" \"\${DEST_DLL}\" RESULT_VARIABLE COPY_DLL_RESULT)\nif(NOT COPY_DLL_RESULT EQUAL 0)\n  message(FATAL_ERROR \"Failed to stage prebuilt liblogger DLL from '\${SOURCE_DLL}' to '\${DEST_DLL}'\")\nendif()\nif(STAGE_PDB)\n  if(NOT EXISTS \"\${SOURCE_PDB}\")\n    message(FATAL_ERROR \"Expected prebuilt liblogger PDB at '\${SOURCE_PDB}'\")\n  endif()\n  execute_process(COMMAND \"${CMAKE_COMMAND}\" -E copy_if_different \"\${SOURCE_PDB}\" \"\${DEST_PDB}\" RESULT_VARIABLE COPY_PDB_RESULT)\n  if(NOT COPY_PDB_RESULT EQUAL 0)\n    message(FATAL_ERROR \"Failed to stage prebuilt liblogger PDB from '\${SOURCE_PDB}' to '\${DEST_PDB}'\")\n  endif()\nendif()\n"
     )
 
     set(TOOLSCREEN_LIBLOGGER_STAGE_DEPENDENCIES
@@ -668,7 +677,7 @@ if(TOOLSCREEN_ENABLE_JAR_PACKAGING OR TOOLSCREEN_ENABLE_EXE_PACKAGING)
     FetchContent_Declare(
         easyinjectbundled
         GIT_REPOSITORY https://github.com/jojoe77777/EasyInjectBundled.git
-        GIT_TAG 3fa4a8d8a6b2ad65ebff7b2c4b8277e7f46992e3
+        GIT_TAG e4c34ce516bae373cd85ce15fb4408f059054e9c
     )
 
     FetchContent_GetProperties(easyinjectbundled)
@@ -783,7 +792,7 @@ if(TOOLSCREEN_ENABLE_JAR_PACKAGING OR TOOLSCREEN_ENABLE_EXE_PACKAGING)
         FetchContent_Declare(
             easyinjectbundled_exe
             GIT_REPOSITORY https://github.com/jojoe77777/EasyInjectBundled.git
-            GIT_TAG 3fa4a8d8a6b2ad65ebff7b2c4b8277e7f46992e3
+            GIT_TAG e4c34ce516bae373cd85ce15fb4408f059054e9c
         )
 
         FetchContent_GetProperties(easyinjectbundled_exe)
@@ -1059,6 +1068,8 @@ set(TOOLSCREEN_GUI_INTEGRATION_SUITE_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/gui_integration/rebind_tests.inl
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/gui_integration/render_tests.inl
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/gui_integration/ui_and_log_tests.inl
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/gui_integration/hook_tests.inl
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/gui_integration/vulkan_tests.inl
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/gui_integration/runner.inl
 )
 
@@ -1128,7 +1139,42 @@ toolscreen_enable_release_symbols(toolscreen_gui_integration_tests)
 set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     log-multi-instance-latest-suffix
     log-header-includes-peer-info
+    log-compression-roundtrip
+    log-concurrent-flush-keeps-lines
+    log-windows-error-text
+    log-early-init-lines
     settings-validate-image-file-non-ascii-path
+    settings-validate-image-file-missing-share
+    settings-upload-redacts-browser-overlays
+    browser-overlay-helpers
+    custom-cursor-names
+    settings-upload-trims-log-middle
+    settings-custom-theme-keeps-preset-colors
+    settings-image-appears-later
+    settings-translation-fallback
+    settings-minecraft-version-ids
+    settings-new-item-name-skips-used-names
+    settings-basic-active-mode-resize
+    settings-old-sensitivities-switch-one-by-one
+    settings-key-repeat-drag-keeps-other-auto
+    settings-basic-ninjabrain-toggle-starts-client
+    settings-spinner-hold
+    settings-mode-rename
+    settings-browser-overlay-rename
+    settings-hotkey-buttons
+    settings-resets-update-modes
+    settings-ninjabrain-modes-and-reset
+    mode-rename-updates-references
+    mode-file-keeps-newest-mode
+    mode-borderless-follows-window
+    key-rebind-binding-event-keeps-message-key
+    key-rebind-gui-keyboard-layout-split-trigger-clears-scan
+    key-rebind-gui-keyboard-layout-dismiss-cancels-capture
+    key-rebind-gui-keyboard-layout-cancel-keeps-rebind
+    key-rebind-gui-keyboard-layout-enables-rebind
+    key-rebind-gui-keyboard-layout-cursor-state-clears-character
+    key-rebind-gui-keyboard-layout-cursor-state-keeps-own-key
+    key-rebind-gui-keyboard-layout-cursor-state-scroll
     log-archive-collision-handling
     log-released-slot-reuse
     config-default-load
@@ -1175,6 +1221,12 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     config-load-eyezoom-invalid-active-overlay-reset
     config-load-window-overlay-crop-migrated
     config-load-window-overlay-capture-method-migrated
+    config-load-window-overlay-frame-crop-kept
+    config-load-old-drawing-settings
+    config-load-unused-drawing-settings
+    config-load-cursor-trail-look
+    config-load-window-overlay-fps-exact
+    config-load-window-overlay-ansi-title-matches
     config-load-key-rebind-unicode-string-parsed
     config-load-key-rebind-escaped-unicode-string-parsed
     config-load-key-rebind-hex-unicode-string-parsed
@@ -1210,6 +1262,40 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     key-rebind-runtime-held-output-released-on-mouse-output-up
     key-rebind-runtime-held-output-released-on-modifier-output-up
     key-rebind-runtime-held-output-released-on-gui-open
+    key-rebind-runtime-held-mouse-output-ignores-auto-repeat
+    key-rebind-runtime-early-release-keeps-source-held
+    key-rebind-runtime-pause-output
+    key-rebind-runtime-hotkey-on-source-keeps-pairs
+    key-rebind-runtime-repeat-keeps-pressed-rebind
+    key-rebind-runtime-toggle-keeps-mode-sizes
+    key-rebind-runtime-altgr-control-passes-through
+    key-rebind-runtime-mouse-messages-carry-held-buttons
+    key-rebind-runtime-sdl-relative-mouse
+    hotkey-runtime-settings-click-stays-hidden
+    hotkey-runtime-swapped-mouse-buttons
+    hotkey-runtime-sdl-blocked-mouse-button
+    key-rebind-runtime-char-needs-its-key
+    key-rebind-runtime-shift-release-keeps-shared-output
+    key-rebind-runtime-toggle-saved-while-playing
+    key-rebind-runtime-old-pause-output
+    key-rebind-runtime-scroll-output
+    key-rebind-runtime-cursor-hidden-in-menu
+    hotkey-runtime-press-ignores-auto-repeat
+    hotkey-runtime-toggles-ignore-auto-repeat
+    hotkey-runtime-hold-follows-its-press
+    hotkey-runtime-hold-ends-after-background-release
+    hotkey-runtime-exclusion-detects-early-vulkan-key
+    hotkey-runtime-settings-keep-pressed-keys
+    hotkey-runtime-overlay-focus-releases-held-input
+    hotkey-runtime-vulkan-gui-press-counts-once
+    hotkey-runtime-release-needs-its-press
+    hotkey-runtime-release-uses-state-at-release
+    hotkey-runtime-release-canceled-by-any-key
+    hotkey-runtime-game-state-needs-source
+    hotkey-runtime-suppressed-modifier-matches
+    hotkey-runtime-old-rebind-hides-modifier
+    hotkey-runtime-sensitivity-keeps-its-rounding
+    hotkey-runtime-sensitivity-removed-hotkey
     key-rebind-runtime-cursor-state-priority-and-fallback
     key-rebind-gui-keyboard-layout-full-bind-and-trigger
     key-rebind-gui-keyboard-layout-split-bind-and-trigger
@@ -1220,9 +1306,12 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     key-rebind-gui-keyboard-layout-mouse-trigger-label-mapping
     key-rebind-gui-keyboard-layout-xbutton-trigger-label-mapping
     key-rebind-gui-keyboard-layout-scroll-trigger-label-mapping
+    key-rebind-gui-keyboard-layout-print-screen-label
     key-rebind-gui-keyboard-layout-scroll-source-popup-options
     key-rebind-gui-keyboard-layout-cursor-state-override
+    key-rebind-gui-keyboard-layout-cursor-state-own-output
     key-rebind-gui-keyboard-layout-add-custom-bind-button
+    key-rebind-gui-keyboard-layout-add-custom-bind-escape
     key-rebind-gui-keyboard-layout-remove-custom-bind-button
     key-rebind-gui-keyboard-layout-add-built-in-custom-bind-button
     key-rebind-gui-keyboard-layout-change-custom-input-picker
@@ -1247,44 +1336,96 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     config-load-invalid-without-backup-kept-in-place
     config-load-snapshot-dedup
     config-load-stale-temp-files-removed
+    config-load-interrupted-save-restored
+    config-load-float-colors
+    config-save-keeps-unreadable-file
+    config-save-while-saving
+    config-save-after-gui-close
+    config-load-fullscreen-stretch-not-dirty
+    config-load-instance-directory-unicode-path
+    settings-upload-without-instance-directory
+    settings-upload-hides-player
     config-load-browser-overlay-defaults
     config-load-window-overlay-defaults
     config-load-image-defaults
     config-load-hotkey-default-flags
     config-load-sensitivity-hotkey-default-flags
+    config-old-behavior-round-trip
+    config-old-behavior-swapped-mouse-buttons
+    config-load-older-version-keeps-behavior
+    config-defaults-have-no-old-behavior
     config-load-image-color-key-default-sensitivity
     config-load-window-overlay-color-key-default-sensitivity
     config-load-browser-overlay-color-key-default-sensitivity
+    config-load-repairs-bundled-font
+    config-load-unreadable-folder
+    config-load-held-file
     mode-mirror-render-screen-anchors
     mode-mirror-render-viewport-anchors
     mode-mirror-render-screen-anchor-size-matrix
     mode-mirror-render-viewport-anchor-size-matrix
     mode-mirror-render-raw-output-dynamic-border-size
     mode-mirror-render-low-alpha-visibility
+    mode-mirror-render-relative-stretching
+    mode-mirror-render-transparent-output-border
+    mode-eyezoom-slide-zoom-in
+    cursor-trail-stamp-spacing
+    cursor-trail-sprite-upright
+    image-load-bottom-row-first
+    gradient-stop-sort
     mode-mirror-group-render
     mode-mirror-group-relative-position-resolution
     mode-mirror-group-slide-unit-transition
+    mode-mirror-transition-placement
+    mode-removed-items-free-textures
+    mode-border-corner-limit
     mode-window-overlay-render
     mode-window-overlay-render-resets-blend-equation
     mode-window-overlay-render-unbinds-sampler
+    mode-window-overlay-hit-test-matches-render
+    mode-window-overlay-follows-config
+    mode-window-overlay-capture-schedule
+    mode-window-overlay-retries-missing-buffers
+    mode-window-overlay-busy-target
+    mode-window-overlay-forwards-keys-once
+    mode-image-size-unknown-until-loaded
+    virtual-camera-timestamp
+    editor-corner-drag
+    editor-mirror-drag
+    editor-selection-panel-position
+    mode-mirror-capture-zone-resize
     mode-browser-overlay-render
     mode-image-overlay-render-png
     mode-image-overlay-render-mpeg
+    video-odd-size-edges
     mode-ninjabrain-overlay-render
     render-ninjabrain-information-message-translation-spans
+    render-ninjabrain-translated-glyphs
+    gl-scoped-state-unbinds-sampler
+    gl-texture-grid-restores-state
+    gl-cursor-load-keeps-texture-binding
     rebind-indicator-renders-below-settings-gui
+    rebind-indicator-follows-profile-switch
     config-error-gui
     profiler-unspecified-breakdown
     profiler-exited-thread-lifetime
+    image-load-outdated-decode-dropped
     ninjabrain-extreme-prediction-payload
+    ninjabrain-keeps-newest-throws
+    ninjabrain-invalid-address-reports-offline
     settings-gui-basic
     settings-gui-advanced
     settings-key-repeat-system-repeat-hides-local-controls
     settings-mouse-translation-prefers-live-viewport
     mode-switch-invalidates-latest-viewport-size
+    mode-switch-posts-size-after-publish
+    mode-transition-snapshot-lock
     settings-search-subcategory-filtering
     settings-search-specific-options
     settings-search-reset-on-close
+    settings-font-picker-follows-config
+    settings-close-releases-held-keys
+    settings-masked-path-reset-on-close
     settings-tab-general-default
     settings-tab-other-default
     settings-tab-supporters-default
@@ -1313,22 +1454,74 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     settings-tab-appearance-populated
     settings-tab-misc-populated
     settings-tab-supporters-populated
+    settings-tabs-keep-old-drawing
+    settings-edits-fix-old-drawing
+    vulkan-overlay-border-outside-rectangle
+    vulkan-old-border-placement
+    vulkan-mirror-capture
+    vulkan-gradient-direction
+    vulkan-rebind-indicator-corner
+    vulkan-texture-sources
+    vulkan-editor-drags-fix-old-drawing
+    vulkan-obs-settings-gui-windows
+    vulkan-overlay-exception-keeps-frame
+    vulkan-window-overlay-anchors
+    vulkan-image-browser-anchors
+    vulkan-camera-releases-imports-before-unmap
+    vulkan-gui-hotkey-poll-ignores-gaps
+    vulkan-gui-hotkey-mouse-buttons
+    vulkan-missed-by-toolscreen-warning
+    vulkan-fake-driver-tracking
+    vulkan-loader-before-toolscreen
+    hook-input-override-record
+    hook-game-texture-matches-render-size
+    hook-present-blit-without-direct-state-access
+    hook-blank-cursor
+    hook-raw-mouse-scaling
+    hook-raw-mouse-scaling-keeps-old-rounding
+    hook-layer-child-process-stays-inert
+    hook-game-window-tracking
+    hook-chained-window-procedure
+    hook-confined-cursor-area
+    hook-sdl-display-change-resends-mode-size
+    hook-sdl-grabbed-mouse-stays-in-window
+    hook-sdl-fullscreen-exit-restores-size
+    hook-failure-keeps-others
+    hook-second-copy
     profile-apply-fields-roundtrip
+    profile-keeps-drawing-settings
     profile-profiles-config-roundtrip
     profile-name-validation
     profile-create-duplicate-delete
+    profile-keeps-old-behavior
     profile-migrate
     profile-delete-guards
     profile-rename
     profile-selective-switch-shared-fallback
     profile-case-insensitive-collisions
     profile-recover-missing-metadata
+    profile-write-protected-file
     profile-recover-damaged-profile-file
     profile-recover-damaged-metadata
     profile-backup-follows-rename-and-delete
+    profile-unloaded-file-kept
+    profile-directory-cannot-be-created
+    profile-seed-from-old-config-migrates-once
+    profile-active-file-removed
+    profile-save-failure-keeps-dirty
+    profile-exit-save-ignores-held-lock
+    profile-switch-waits-for-background-save
+    profile-switch-applies-runtime-state
+    profile-sections-survive-dropped-metadata
+    profile-sections-recorded-for-older-files
+    profile-locked-metadata-kept
+    profile-other-instance-metadata-merged
+    profile-switch-keeps-shared-hotkey-targets
+    profile-switch-requests-game-resize
     profile-async-save-skip-deleted-profile
     profile-switch-ninjabrain-async-stop
     profile-switch-ninjabrain-async-restart
+    ninjabrain-offline-keeps-data-stale
     profile-switch-invalid-default-mode-fallback
     profile-switch-reader-mode-fallback
     profile-switch-concurrent-readers
@@ -1434,7 +1627,32 @@ add_executable(toolscreen_path_sanitize_tests
 
 add_executable(toolscreen_startup_lifecycle_tests
     tests/startup_lifecycle_tests.cpp
+    src/hooks/glfw_module.cpp
 )
+target_include_directories(toolscreen_startup_lifecycle_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(toolscreen_startup_lifecycle_tests PRIVATE UNICODE _UNICODE NOMINMAX)
+
+# Stand-in GLFW that the startup tests load under different file names.
+add_library(toolscreen_fake_glfw SHARED tests/fake_glfw.cpp)
+toolscreen_configure_target_outputs(toolscreen_fake_glfw)
+add_dependencies(toolscreen_startup_lifecycle_tests toolscreen_fake_glfw)
+add_dependencies(toolscreen_gui_integration_tests toolscreen_fake_glfw)
+
+# Stand-in lwjgl.dll and jvm.dll for the startup tests.
+add_library(toolscreen_fake_lwjgl SHARED tests/fake_lwjgl.cpp)
+target_include_directories(toolscreen_fake_lwjgl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+toolscreen_configure_target_outputs(toolscreen_fake_lwjgl)
+add_dependencies(toolscreen_startup_lifecycle_tests toolscreen_fake_lwjgl)
+
+# Stand-in vulkan-1.dll. It has its own folder so that no other test loads it instead of the real one.
+add_library(toolscreen_fake_vulkan_loader SHARED tests/fake_vulkan_loader.cpp)
+target_include_directories(toolscreen_fake_vulkan_loader PRIVATE ${vulkan_headers_SOURCE_DIR}/include)
+set_target_properties(toolscreen_fake_vulkan_loader PROPERTIES
+    OUTPUT_NAME vulkan-1
+    RUNTIME_OUTPUT_DIRECTORY "${TOOLSCREEN_ARTIFACT_ROOT}/$<CONFIG>/fake_vulkan"
+    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib/$<CONFIG>/fake_vulkan"
+)
+add_dependencies(toolscreen_gui_integration_tests toolscreen_fake_vulkan_loader)
 
 if(MSVC)
     target_compile_options(toolscreen_startup_lifecycle_tests PRIVATE /W3 /MP /EHsc)
@@ -1451,7 +1669,12 @@ foreach(test_case IN ITEMS
     sdl_relative_mouse_mode_defers_while_gui_open
     opengl_latches_only_after_initialization
     vulkan_rejects_missing_exact_window
-    vulkan_teardown_waits_for_recording)
+    vulkan_teardown_waits_for_recording
+    renamed_glfw_is_found_from_the_game_window
+    glfw_that_owns_the_game_window_wins
+    lwjgl_thread_calls_stay_off_until_it_is_ready
+    lwjgl_already_loaded_is_only_guarded_while_not_ready
+    lwjgl_guard_works_with_two_users_and_unload)
     add_test(NAME toolscreen_startup_lifecycle_${test_case}
         COMMAND $<TARGET_FILE:toolscreen_startup_lifecycle_tests> --run ${test_case})
 endforeach()
@@ -1496,6 +1719,13 @@ set(TOOLSCREEN_PATH_SANITIZE_TEST_CASES
     filename_from_forward_slash_path
     filename_no_separator_passthrough
     filename_empty_passthrough
+    account_arguments_hidden
+    account_arguments_hidden_when_quoted
+    account_arguments_hidden_in_log_text
+    other_text_keeps_account_words
+    player_found
+    player_hidden
+    player_with_ordinary_name_hidden
 )
 
 foreach(test_case IN LISTS TOOLSCREEN_PATH_SANITIZE_TEST_CASES)
@@ -1629,6 +1859,7 @@ set(TOOLSCREEN_GAME_STATE_SOURCE_TEST_CASES
     hermes_inworld_free_when_screen
     hermes_title_when_no_world
     hermes_loading_screen_generating
+    hermes_modern_loading_screen
     hermes_seedqueue_wall
     hermes_invalid_json_nullopt
     select_prefers_hermes
@@ -1640,6 +1871,7 @@ set(TOOLSCREEN_GAME_STATE_SOURCE_TEST_CASES
     alive_future_skew_within_threshold_true
     alive_corrupt_heartbeat_false
     alive_negative_current_time_false
+    state_file_from_this_run
 )
 
 foreach(test_case IN LISTS TOOLSCREEN_GAME_STATE_SOURCE_TEST_CASES)
@@ -1757,6 +1989,7 @@ if(TOOLSCREEN_POWERSHELL_EXECUTABLE)
                 -MinecraftVersion ${game_test_version} -GraphicsBackend ${game_test_backend} -Configuration $<CONFIG>
                 -BuildDir "${CMAKE_BINARY_DIR}"
                 -Filter "startup.,config.load_error_screen"
+                -RequiredTests "config.load_error_screen"
                 -ConfigFixture "${CMAKE_CURRENT_SOURCE_DIR}/tests/game/fixtures/broken_config.toml"
         )
         add_test(
@@ -1766,6 +1999,7 @@ if(TOOLSCREEN_POWERSHELL_EXECUTABLE)
                 -MinecraftVersion ${game_test_version} -GraphicsBackend ${game_test_backend} -Configuration $<CONFIG>
                 -BuildDir "${CMAKE_BINARY_DIR}"
                 -Filter "startup.,render.frames_hooked,config.recovered_from_backup"
+                -RequiredTests "config.recovered_from_backup"
                 -ConfigFixture "${CMAKE_CURRENT_SOURCE_DIR}/tests/game/fixtures/corrupt_config_with_backup"
         )
         set_tests_properties(${game_test_prefix}_config_error ${game_test_prefix}_config_restore PROPERTIES

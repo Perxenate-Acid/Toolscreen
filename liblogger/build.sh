@@ -14,7 +14,7 @@ detect_liblogger_version() {
   local patch
 
   if [[ ! -f "${version_file}" ]]; then
-    echo "1.1.1"
+    echo "1.1.2"
     return 0
   fi
 
@@ -25,7 +25,7 @@ detect_liblogger_version() {
   if [[ -n "${major}" && -n "${minor}" && -n "${patch}" ]]; then
     echo "${major}.${minor}.${patch}"
   else
-    echo "1.1.1"
+    echo "1.1.2"
   fi
 }
 
@@ -288,6 +288,7 @@ COMMON_FLAGS=(
   "-DLIBLOGGER_VERSION_STR=\"${LIBLOGGER_VERSION}\""
   -Wl,--gc-sections
   -Wl,--as-needed
+  -Wl,-z,nodelete # LibLogger threads are never joined, so the library must stay loaded
   -static-libgcc
   -static-libstdc++
   -shared

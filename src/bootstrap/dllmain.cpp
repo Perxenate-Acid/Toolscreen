@@ -4,10 +4,12 @@
 #include "gui/imgui_cache.h"
 #include "hooks/input_hook.h"
 #include "testing/game_test_mode.h"
+#include "runtime/input_setting_override.h"
 #include "runtime/logic_thread.h"
 #include "render/mirror_thread.h"
 #include "render/obs_thread.h"
 #include "common/font_assets.h"
+#include "common/lwjgl_thread_guard.h"
 #include "common/profiler.h"
 #include "common/resize_perf.h"
 #include "render/render.h"
@@ -15,6 +17,7 @@
 #include "render/vulkan/vulkan_hooks.h"
 #include "platform/resource.h"
 #include "common/i18n.h"
+#include "hooks/glfw_module.h"
 #include "hooks/hook_chain.h"
 #include "common/utils.h"
 #include "version.h"
@@ -78,6 +81,7 @@ void PublishConfigSnapshot() {
 void PublishConfigSnapshot(const Config& config) {
     Config sanitizedConfig = config;
     SanitizeConfigKeyRebindsForCannotTypeTriggers(sanitizedConfig);
+    RemoveMissingHotkeyModes(sanitizedConfig, /*logChanges=*/false);
     auto snapshot = std::make_shared<const Config>(std::move(sanitizedConfig));
     // Lock-free publish: atomic store of shared_ptr.
     g_configSnapshot.store(std::move(snapshot), std::memory_order_release);
@@ -174,7 +178,23 @@ void ClearTempSensitivityOverride() {
     g_tempSensitivityOverride.active = false;
     g_tempSensitivityOverride.sensitivityX = 1.0f;
     g_tempSensitivityOverride.sensitivityY = 1.0f;
+    g_tempSensitivityOverride.exactX = true;
+    g_tempSensitivityOverride.exactY = true;
     g_tempSensitivityOverride.activeSensHotkeyIndex = -1;
+}
+
+void OnSensitivityHotkeyRemoved(int index) {
+    {
+        std::lock_guard<std::mutex> lock(g_tempSensitivityMutex);
+        int& activeIndex = g_tempSensitivityOverride.activeSensHotkeyIndex;
+        if (activeIndex > index) {
+            --activeIndex;
+            return;
+        }
+        // -1 is a hotkey without toggle, which could be the removed one.
+        if (activeIndex != index && activeIndex != -1) return;
+    }
+    ClearTempSensitivityOverride();
 }
 
 std::atomic<bool> g_cursorsNeedReload{ false };
@@ -235,12 +255,6 @@ std::mutex g_hotkeyMainKeysMutex;
 
 std::mutex g_hotkeyTimestampsMutex;
 
-// Track trigger-on-release hotkeys that are currently pressed
-std::set<std::string> g_triggerOnReleasePending;
-// Track which pending trigger-on-release hotkeys have been invalidated
-std::set<std::string> g_triggerOnReleaseInvalidated;
-std::mutex g_triggerOnReleaseMutex;
-
 std::atomic<bool> g_imageDragMode{ false };
 std::string g_draggedImageName = "";
 std::mutex g_imageDragMutex;
@@ -282,9 +296,10 @@ std::atomic<int> g_wmMouseMoveCount{ 0 };
 
 ModeTransitionAnimation g_modeTransition;
 std::mutex g_modeTransitionMutex;
-// Lock-free snapshot for viewport hook
+// Read through GetViewportTransitionGeometry and GetViewportTransitionTargetModeId
 ViewportTransitionSnapshot g_viewportTransitionSnapshots[2];
 std::atomic<int> g_viewportTransitionSnapshotIndex{ 0 };
+std::shared_mutex g_viewportTransitionSnapshotLock;
 
 PendingModeSwitch g_pendingModeSwitch;
 std::mutex g_pendingModeSwitchMutex;
@@ -315,9 +330,11 @@ std::atomic<bool> g_gameWindowActive{ false };
 // subclassed procedure sees or by ApplyPendingInitialInputState.
 std::atomic<bool> g_pendingInitialInputStateApply{ false };
 
-std::thread g_monitorThread;
-std::thread g_imageMonitorThread;
-static std::thread g_hookCompatThread;
+// Thread objects and what their threads use are never destroyed. When the process exits, Windows has already ended the
+// threads, and destroying a std::thread that was not joined calls abort().
+std::thread& g_monitorThread = *new std::thread;
+std::thread& g_imageMonitorThread = *new std::thread;
+static std::thread& g_hookCompatThread = *new std::thread;
 static std::atomic<bool> g_stopHookCompat{ false };
 HANDLE g_resizeThread = NULL;
 std::atomic<bool> g_stopMonitoring{ false };
@@ -326,6 +343,7 @@ std::wstring g_stateFilePath;
 std::wstring g_hermesAliveFilePath;
 std::wstring g_stateOutputFilePath;
 std::atomic<bool> g_isStateOutputAvailable{ false };
+std::atomic<bool> g_isModernLoadingScreen{ false };
 std::atomic<GameStateSourceKind> g_activeGameStateSource{ GameStateSourceKind::None };
 
 std::vector<DecodedImageData> g_decodedImagesQueue;
@@ -383,11 +401,8 @@ void SyncVirtualCameraRuntimeState(bool enabled) {
     uint32_t height = 0;
     if (!GetPreferredVirtualCameraResolution(width, height)) { return; }
 
-    // Flush any debounced resize from OnGameWindowResized
-    FlushPendingVirtualCameraResize();
-
     if (IsVirtualCameraActive()) {
-        // If already active but at a different preferred resolution, resize in-place
+        // At a different preferred resolution this stops the camera, and a later call starts it again below.
         uint32_t activeWidth = 0, activeHeight = 0;
         if (GetVirtualCameraResolution(activeWidth, activeHeight) &&
             (activeWidth != width || activeHeight != height)) {
@@ -422,7 +437,21 @@ bool SubclassGameWindow(HWND hwnd) {
     if (currentSubclassed == hwnd && g_originalWndProc != NULL) {
         const WNDPROC currentProc = reinterpret_cast<WNDPROC>(
             GetWindowLongPtr(hwnd, GWLP_WNDPROC));
-        if (currentProc == SubclassedWndProc) {
+        // Another mod can put its own procedure in front that still calls Toolscreen's. Installing again would make the
+        // two call each other forever, so ask whether messages still get here.
+        static WNDPROC s_chainedProc = NULL;
+        if (currentProc == SubclassedWndProc || (currentProc != NULL && currentProc == s_chainedProc)) {
+            return true;
+        }
+        s_chainedProc = NULL;
+        DWORD_PTR answer = 0;
+        if (currentProc != NULL &&
+            SendMessageTimeoutW(hwnd, GetToolscreenIsInstalledMessageId(), 0, 0, SMTO_ABORTIFHUNG, 50, &answer) == 0) {
+            return true; // No answer from a busy window. The next check asks again.
+        }
+        if (answer == 1) {
+            s_chainedProc = currentProc;
+            Log("Another window procedure was installed in front of Toolscreen's and still calls it; leaving it in place.");
             return true;
         }
         Log(
@@ -483,6 +512,9 @@ void ApplyPendingInitialInputState(HWND hwnd) {
     Log("Applied deferred input state: the game window reached the foreground without a focus message.");
 }
 
+static std::mutex g_hookNamesMutex;
+static std::map<void*, std::string> g_hookNames;
+
 template <typename T> bool CreateHookOrDie(LPVOID pTarget, LPVOID pDetour, T** ppOriginal, const char* hookName) {
     if (pTarget == NULL) {
         std::string warnMsg = std::string("WARNING: ") + hookName + " function not found (NULL pointer)";
@@ -495,6 +527,59 @@ template <typename T> bool CreateHookOrDie(LPVOID pTarget, LPVOID pDetour, T** p
         return false;
     }
     LogCategory("init", "Created hook for " + std::string(hookName));
+    std::lock_guard<std::mutex> lock(g_hookNamesMutex);
+    g_hookNames[pTarget] = hookName;
+    return true;
+}
+
+static std::mutex g_enableHooksMutex;
+static std::vector<std::pair<void*, HRESULT>> g_failedHooks; // Written by MinHook during MH_EnableHook(MH_ALL_HOOKS).
+static std::set<void*> g_reportedHooks;
+std::atomic<size_t> g_failedHookCount{ 0 };
+
+static void WINAPI RecordFailedHook(LPVOID target, HRESULT result) { g_failedHooks.emplace_back(target, result); }
+
+// By default one function that cannot be hooked makes MinHook drop all the others too.
+void KeepHooksIndependent() { MH_SetBulkOperationMode(TRUE, &RecordFailedHook); }
+
+// Enables all created hooks and logs each one that failed, once. A hook that failed still calls the real function, so the
+// others can work without it. Returns false when MinHook could not enable any.
+bool EnableCreatedHooks() {
+    std::vector<std::pair<void*, HRESULT>> newFailures;
+    std::vector<void*> recovered;
+    MH_STATUS status = MH_OK;
+    {
+        std::lock_guard<std::mutex> lock(g_enableHooksMutex);
+        g_failedHooks.clear();
+        status = MH_EnableHook(MH_ALL_HOOKS);
+        if (status == MH_OK || status == MH_ERROR_PARTIAL_FAILURE) {
+            std::set<void*> failed;
+            for (const auto& failure : g_failedHooks) {
+                failed.insert(failure.first);
+                if (!g_reportedHooks.contains(failure.first)) { newFailures.push_back(failure); }
+            }
+            std::set_difference(g_reportedHooks.begin(), g_reportedHooks.end(), failed.begin(), failed.end(), std::back_inserter(recovered));
+            g_failedHookCount = failed.size();
+            g_reportedHooks = std::move(failed);
+        }
+    }
+    // Not under the lock: describing an address can load a DLL, which can end up here again.
+    if (status != MH_OK && status != MH_ERROR_PARTIAL_FAILURE) {
+        Log("ERROR: Could not enable the hooks (" + std::string(MH_StatusToString(status)) + ").");
+        return false;
+    }
+    const auto nameOf = [](void* target) {
+        std::lock_guard<std::mutex> lock(g_hookNamesMutex);
+        const auto it = g_hookNames.find(target);
+        return it != g_hookNames.end() ? it->second : std::string("a function");
+    };
+    for (const auto& [target, result] : newFailures) {
+        std::ostringstream reason;
+        reason << "0x" << std::hex << static_cast<unsigned long>(result);
+        Log("ERROR: Could not hook " + nameOf(target) + " at " + HookChain::DescribeAddressWithOwner(target) + " (" + reason.str() +
+            "). The other hooks stay active.");
+    }
+    for (void* target : recovered) { Log("Hooked " + nameOf(target) + " after an earlier failure."); }
     return true;
 }
 
@@ -586,15 +671,52 @@ void RebuildHotkeyMainKeys() {
     RebuildHotkeyMainKeys_Internal();
 }
 
+static constexpr wchar_t kMouseSpeedRecord[] = L"MouseSpeed";
+static constexpr wchar_t kFilterKeysRecord[] = L"FilterKeys";
+
+static bool ReadWindowsMouseSpeed(int& speed) { return SystemParametersInfo(SPI_GETMOUSESPEED, 0, &speed, 0) != FALSE; }
+
+static bool WriteWindowsMouseSpeed(int speed) {
+    return SystemParametersInfo(SPI_SETMOUSESPEED, 0, reinterpret_cast<void*>(static_cast<intptr_t>(speed)), 0) != FALSE;
+}
+
+static bool ReadFilterKeys(FILTERKEYS& filterKeys) {
+    filterKeys.cbSize = sizeof(FILTERKEYS);
+    return SystemParametersInfo(SPI_GETFILTERKEYS, sizeof(FILTERKEYS), &filterKeys, 0) != FALSE;
+}
+
+static bool WriteFilterKeys(FILTERKEYS filterKeys) {
+    return SystemParametersInfo(SPI_SETFILTERKEYS, sizeof(FILTERKEYS), &filterKeys, 0) != FALSE;
+}
+
+// Flags are left out: Windows and the keyboard shortcut can change them without touching the timings.
+static bool SameFilterKeysTimings(const FILTERKEYS& a, const FILTERKEYS& b) {
+    return a.iWaitMSec == b.iWaitMSec && a.iDelayMSec == b.iDelayMSec && a.iRepeatMSec == b.iRepeatMSec && a.iBounceMSec == b.iBounceMSec;
+}
+
+// Undoes the mouse speed and key repeat of a game that was killed while it had focus.
+static void RestoreAbandonedInputSettings() {
+    const InputSettingOverride::Lock lock;
+    if (InputSettingOverride::RestoreAbandoned<int>(HKEY_CURRENT_USER, kMouseSpeedRecord, ReadWindowsMouseSpeed, std::equal_to<int>(),
+                                                    WriteWindowsMouseSpeed)) {
+        Log("Restored the Windows mouse speed left behind by a game that did not exit normally.");
+    }
+    if (InputSettingOverride::RestoreAbandoned<FILTERKEYS>(HKEY_CURRENT_USER, kFilterKeysRecord, ReadFilterKeys, SameFilterKeysTimings,
+                                                           WriteFilterKeys)) {
+        Log("Restored the key repeat settings left behind by a game that did not exit normally.");
+    }
+}
+
 // Save the original Windows mouse speed setting
 void SaveOriginalWindowsMouseSpeed() {
-    int currentSpeed = 0;
-    if (SystemParametersInfo(SPI_GETMOUSESPEED, 0, &currentSpeed, 0)) {
-        g_originalWindowsMouseSpeed = currentSpeed;
-        LogCategory("init", "Saved original Windows mouse speed: " + std::to_string(currentSpeed));
+    int originalSpeed = 0;
+    if (InputSettingOverride::ReadOriginal<int>(HKEY_CURRENT_USER, kMouseSpeedRecord, ReadWindowsMouseSpeed, std::equal_to<int>(),
+                                                originalSpeed)) {
+        g_originalWindowsMouseSpeed = originalSpeed;
+        LogCategory("init", "Saved original Windows mouse speed: " + std::to_string(originalSpeed));
     } else {
         Log("WARNING: Failed to get current Windows mouse speed");
-        g_originalWindowsMouseSpeed = 10;
+        if (g_originalWindowsMouseSpeed == 0) g_originalWindowsMouseSpeed = 10;
     }
 }
 
@@ -608,6 +730,7 @@ static bool ShouldOwnGlobalInputState() {
 
 // Apply the configured Windows mouse speed (if enabled)
 void ApplyWindowsMouseSpeed() {
+    const InputSettingOverride::Lock lock;
     if (!ShouldOwnGlobalInputState()) {
         RestoreWindowsMouseSpeed();
         return;
@@ -616,20 +739,18 @@ void ApplyWindowsMouseSpeed() {
     int targetSpeed = g_config.windowsMouseSpeed;
 
     if (targetSpeed == 0) {
-        if (g_windowsMouseSpeedApplied.load()) {
-            if (SystemParametersInfo(SPI_SETMOUSESPEED, 0, reinterpret_cast<void*>(static_cast<intptr_t>(g_originalWindowsMouseSpeed)),
-                                     0)) {
-                Log("Restored Windows mouse speed to: " + std::to_string(g_originalWindowsMouseSpeed));
-            }
-            g_windowsMouseSpeedApplied.store(false);
-        }
+        RestoreWindowsMouseSpeed();
         return;
     }
 
     if (targetSpeed < 1) targetSpeed = 1;
     if (targetSpeed > 20) targetSpeed = 20;
 
-    if (SystemParametersInfo(SPI_SETMOUSESPEED, 0, reinterpret_cast<void*>(static_cast<intptr_t>(targetSpeed)), 0)) {
+    // Not at startup: another instance may have had its own speed applied then.
+    if (!g_windowsMouseSpeedApplied.load()) SaveOriginalWindowsMouseSpeed();
+    InputSettingOverride::WriteRecord(HKEY_CURRENT_USER, kMouseSpeedRecord, g_originalWindowsMouseSpeed, targetSpeed);
+
+    if (WriteWindowsMouseSpeed(targetSpeed)) {
         g_windowsMouseSpeedApplied.store(true);
         Log("Applied Windows mouse speed: " + std::to_string(targetSpeed));
     } else {
@@ -639,8 +760,12 @@ void ApplyWindowsMouseSpeed() {
 
 // Restore the original Windows mouse speed on shutdown
 void RestoreWindowsMouseSpeed() {
+    const InputSettingOverride::Lock lock;
     if (g_windowsMouseSpeedApplied.load()) {
-        if (SystemParametersInfo(SPI_SETMOUSESPEED, 0, reinterpret_cast<void*>(static_cast<intptr_t>(g_originalWindowsMouseSpeed)), 0)) {
+        if (InputSettingOverride::TakenOver<int>(HKEY_CURRENT_USER, kMouseSpeedRecord)) {
+            Log("Left the Windows mouse speed to the instance that has focus now.");
+        } else if (WriteWindowsMouseSpeed(g_originalWindowsMouseSpeed)) {
+            InputSettingOverride::DeleteRecord(HKEY_CURRENT_USER, kMouseSpeedRecord);
             Log("Restored Windows mouse speed to: " + std::to_string(g_originalWindowsMouseSpeed));
         } else {
             Log("WARNING: Failed to restore Windows mouse speed");
@@ -650,18 +775,16 @@ void RestoreWindowsMouseSpeed() {
 }
 
 void SaveOriginalKeyRepeatSettings() {
-    g_originalFilterKeys.cbSize = sizeof(FILTERKEYS);
-    if (SystemParametersInfo(SPI_GETFILTERKEYS, sizeof(FILTERKEYS), &g_originalFilterKeys, 0)) {
+    FILTERKEYS original = { sizeof(FILTERKEYS) };
+    if (InputSettingOverride::ReadOriginal<FILTERKEYS>(HKEY_CURRENT_USER, kFilterKeysRecord, ReadFilterKeys, SameFilterKeysTimings,
+                                                       original)) {
+        g_originalFilterKeys = original;
         g_originalFilterKeysCaptured.store(true);
         LogCategory("init", "Saved original FILTERKEYS: flags=0x" + std::to_string(g_originalFilterKeys.dwFlags) +
                                 ", iDelayMSec=" + std::to_string(g_originalFilterKeys.iDelayMSec) +
                                 ", iRepeatMSec=" + std::to_string(g_originalFilterKeys.iRepeatMSec));
     } else {
         Log("WARNING: Failed to get current FILTERKEYS settings");
-        g_originalFilterKeys.dwFlags = 0;
-        g_originalFilterKeys.iDelayMSec = 0;
-        g_originalFilterKeys.iRepeatMSec = 0;
-        g_originalFilterKeysCaptured.store(false);
     }
 }
 
@@ -710,15 +833,22 @@ static int ClampConfiguredKeyRepeatDelayValue(int value, bool useSystemKeyRepeat
     return (std::min)(value, useSystemKeyRepeat ? 300 : 50);
 }
 
+// Windows fills in the FilterKeys timings even while FilterKeys is off, when they do not affect key repeat. Older
+// versions used them anyway, and keyRepeatLegacyAuto keeps that for the configs they saved.
+static bool UseOriginalFilterKeysTimings() {
+    return g_originalFilterKeysCaptured.load(std::memory_order_acquire) &&
+           (g_config.keyRepeatLegacyAuto || (g_originalFilterKeys.dwFlags & FKF_FILTERKEYSON) != 0);
+}
+
 static int GetSystemDefaultKeyRepeatStartDelayMs() {
-    if (g_originalFilterKeysCaptured.load(std::memory_order_acquire) && g_originalFilterKeys.iDelayMSec > 0) {
+    if (UseOriginalFilterKeysTimings() && g_originalFilterKeys.iDelayMSec > 0) {
         return g_originalFilterKeys.iDelayMSec;
     }
     return GetFallbackKeyboardDelayMs();
 }
 
 static int GetSystemDefaultKeyRepeatDelayMs() {
-    if (g_originalFilterKeysCaptured.load(std::memory_order_acquire) && g_originalFilterKeys.iRepeatMSec > 0) {
+    if (UseOriginalFilterKeysTimings() && g_originalFilterKeys.iRepeatMSec > 0) {
         return g_originalFilterKeys.iRepeatMSec;
     }
     return GetFallbackKeyboardRepeatMs();
@@ -749,6 +879,9 @@ static bool ApplySystemKeyRepeatFilterKeys() {
         return true;
     }
 
+    // Not at startup: another instance may have had its own settings applied then.
+    if (!g_filterKeysApplied.load(std::memory_order_acquire)) SaveOriginalKeyRepeatSettings();
+
     FILTERKEYS targetFilterKeys = { sizeof(FILTERKEYS) };
     targetFilterKeys.dwFlags = FKF_FILTERKEYSON;
     targetFilterKeys.iWaitMSec = 0;
@@ -756,7 +889,8 @@ static bool ApplySystemKeyRepeatFilterKeys() {
     targetFilterKeys.iRepeatMSec = (configuredRepeatDelay >= 0) ? configuredRepeatDelay : GetSystemDefaultKeyRepeatDelayMs();
     targetFilterKeys.iBounceMSec = 0;
 
-    if (SystemParametersInfo(SPI_SETFILTERKEYS, sizeof(FILTERKEYS), &targetFilterKeys, 0)) {
+    InputSettingOverride::WriteRecord(HKEY_CURRENT_USER, kFilterKeysRecord, g_originalFilterKeys, targetFilterKeys);
+    if (WriteFilterKeys(targetFilterKeys)) {
         g_filterKeysApplied.store(true, std::memory_order_release);
         Log("Applied FILTERKEYS settings: iDelayMSec=" + std::to_string(targetFilterKeys.iDelayMSec) +
             ", iRepeatMSec=" + std::to_string(targetFilterKeys.iRepeatMSec));
@@ -770,21 +904,22 @@ static bool ApplySystemKeyRepeatFilterKeys() {
 
 void ApplyKeyRepeatSettings() {
     ResetLocalKeyRepeatState(g_subclassedHwnd.load(std::memory_order_acquire));
+    const InputSettingOverride::Lock lock;
     if (!ShouldOwnGlobalInputState()) {
         RestoreKeyRepeatSettings();
         return;
-    }
-
-    if (!g_originalFilterKeysCaptured.load(std::memory_order_acquire)) {
-        SaveOriginalKeyRepeatSettings();
     }
 
     (void)ApplySystemKeyRepeatFilterKeys();
 }
 
 void RestoreKeyRepeatSettings() {
+    const InputSettingOverride::Lock lock;
     if (g_filterKeysApplied.load()) {
-        if (SystemParametersInfo(SPI_SETFILTERKEYS, sizeof(FILTERKEYS), &g_originalFilterKeys, 0)) {
+        if (InputSettingOverride::TakenOver<FILTERKEYS>(HKEY_CURRENT_USER, kFilterKeysRecord)) {
+            Log("Left the FILTERKEYS settings to the instance that has focus now.");
+        } else if (WriteFilterKeys(g_originalFilterKeys)) {
+            InputSettingOverride::DeleteRecord(HKEY_CURRENT_USER, kFilterKeysRecord);
             Log("Restored original FILTERKEYS settings");
         } else {
             Log("WARNING: Failed to restore FILTERKEYS settings");
@@ -1213,7 +1348,7 @@ static bool BoundTextureMatchesPreviousFrameModeSize() {
         return false;
     }
 
-    if (stretchW <= 0 || stretchH <= 0) {
+    if (modeW <= 0 || modeH <= 0) {
         return false;
     }
 
@@ -1221,7 +1356,7 @@ static bool BoundTextureMatchesPreviousFrameModeSize() {
     GLint textureHeight = 0;
     glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &textureWidth);
     glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &textureHeight);
-    return textureWidth == stretchW && textureHeight == stretchH;
+    return textureWidth == modeW && textureHeight == modeH;
 }
 
 
@@ -1389,6 +1524,8 @@ using SDLGETWINDOWFLAGS = uint64_t (*)(void* window);
 using SDLSETWINDOWRELATIVEMOUSEMODE = bool (*)(void* window, bool enabled);
 using SDLGETWINDOWRELATIVEMOUSEMODE = bool (*)(void* window);
 using SDLWARPMOUSEINWINDOW = void (*)(void* window, float x, float y);
+using SDLSETWINDOWFULLSCREENMODE = bool (*)(void* window, const void* mode);
+using SDLSETWINDOWSIZE = bool (*)(void* window, int width, int height);
 using SDLGLGETCURRENTWINDOW = void* (*)();
 
 static SDLCREATEWINDOW oSdlCreateWindow = nullptr;
@@ -1400,10 +1537,10 @@ static SDLGETWINDOWFLAGS sdlGetWindowFlagsProc = nullptr;
 static SDLSETWINDOWRELATIVEMOUSEMODE oSdlSetWindowRelativeMouseMode = nullptr;
 static SDLGETWINDOWRELATIVEMOUSEMODE sdlGetWindowRelativeMouseModeProc = nullptr;
 static SDLWARPMOUSEINWINDOW oSdlWarpMouseInWindow = nullptr;
-// Nonzero while SDL3 warps the cursor to a point the game gave in its own client space: SDL_WarpMouseInWindow, and
-// the restore warp when relative mode turns off. Minecraft believes its window is the mode size, so SDL's
-// ClientToScreen anchors that point to the real client's top-left instead of the presented game viewport.
-static thread_local int t_sdlGameCursorWarpDepth = 0;
+using SDLGETGLOBALMOUSESTATE = uint32_t (*)(float* x, float* y);
+static SDLGETGLOBALMOUSESTATE oSdlGetGlobalMouseState = nullptr;
+static SDLSETWINDOWFULLSCREENMODE oSdlSetWindowFullscreenMode = nullptr;
+static SDLSETWINDOWSIZE oSdlSetWindowSize = nullptr;
 static std::atomic<SDLGLGETCURRENTWINDOW> sdlGlGetCurrentWindowProc{ nullptr };
 using SDLPUSHEVENT = bool (*)(void* event);
 using SDLGETWINDOWID = uint32_t (*)(void* window);
@@ -1484,6 +1621,45 @@ BOOL WINAPI hkClipCursor_ThirdParty(const RECT* lpRect) {
     return ClipCursorHook_Impl(next, lpRect);
 }
 
+// LWJGL 2 hides the cursor by setting a fully transparent one, sized for the display scaling.
+bool IsBlankCursor(HCURSOR cursor) {
+    ICONINFO info{};
+    if (!GetIconInfo(cursor, &info)) return false;
+
+    // Reads a bitmap as 32-bit pixels. Black and white mask bits become 0x000000 and 0xFFFFFF.
+    const auto readPixels = [](HBITMAP bitmap, std::vector<uint32_t>& pixels) {
+        BITMAP size{};
+        if (!bitmap || !GetObject(bitmap, sizeof(size), &size) || size.bmWidth <= 0 || size.bmHeight <= 0) return false;
+        BITMAPINFO format{};
+        format.bmiHeader.biSize = sizeof(format.bmiHeader);
+        format.bmiHeader.biWidth = size.bmWidth;
+        format.bmiHeader.biHeight = -size.bmHeight;
+        format.bmiHeader.biPlanes = 1;
+        format.bmiHeader.biBitCount = 32;
+        format.bmiHeader.biCompression = BI_RGB;
+        pixels.assign(static_cast<size_t>(size.bmWidth) * size.bmHeight, 0);
+        HDC dc = GetDC(NULL);
+        const int rows = GetDIBits(dc, bitmap, 0, size.bmHeight, pixels.data(), &format, DIB_RGB_COLORS);
+        ReleaseDC(NULL, dc);
+        return rows == size.bmHeight;
+    };
+
+    std::vector<uint32_t> mask;
+    std::vector<uint32_t> color;
+    bool blank = readPixels(info.hbmMask, mask) && (!info.hbmColor || readPixels(info.hbmColor, color));
+    if (blank && !info.hbmColor) {
+        // Without a color bitmap, the lower half of the mask holds the colors.
+        color.assign(mask.begin() + mask.size() / 2, mask.end());
+        mask.resize(mask.size() / 2);
+    }
+    blank = blank && std::all_of(mask.begin(), mask.end(), [](uint32_t pixel) { return (pixel & 0xFFFFFF) == 0xFFFFFF; }) &&
+            std::all_of(color.begin(), color.end(), [](uint32_t pixel) { return pixel == 0; });
+
+    if (info.hbmMask) DeleteObject(info.hbmMask);
+    if (info.hbmColor) DeleteObject(info.hbmColor);
+    return blank;
+}
+
 static HCURSOR SetCursorHook_Impl(SETCURSORPROC next, HCURSOR hCursor) {
     if (!next) return NULL;
 
@@ -1513,33 +1689,9 @@ static HCURSOR SetCursorHook_Impl(SETCURSORPROC next, HCURSOR hCursor) {
         }
     }
 
-    ICONINFO ii = { sizeof(ICONINFO) };
-    if (GetIconInfo(hCursor, &ii)) {
-        BITMAP bitmask = {};
-        GetObject(ii.hbmMask, sizeof(BITMAP), &bitmask);
-
-        std::string maskHash = "N/A";
-        if (bitmask.bmWidth > 0 && bitmask.bmHeight > 0) {
-            size_t bufferSize = bitmask.bmWidth * bitmask.bmHeight;
-            std::vector<BYTE> maskPixels(bufferSize, 0);
-            if (GetBitmapBits(ii.hbmMask, static_cast<LONG>(bufferSize), maskPixels.data()) > 0) {
-                uint32_t hash = 0;
-                for (BYTE pixel : maskPixels) { hash = ((hash << 5) + hash) ^ pixel; }
-                std::ostringstream oss;
-                oss << std::hex << hash;
-                maskHash = oss.str();
-            }
-        }
-
-        Log("hkSetCursor: maskHash = " + maskHash);
-
-        if (maskHash == "773ff800") {
-            Log("hkSetCursor: Detected special cursor (maskHash=773ff800), caching for later use");
-            g_specialCursorHandle.store(hCursor);
-        }
-
-        if (ii.hbmMask) DeleteObject(ii.hbmMask);
-        if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    if (IsBlankCursor(hCursor)) {
+        Log("hkSetCursor: Detected the game's blank cursor, caching for later use");
+        g_specialCursorHandle.store(hCursor);
     }
 
     return next(hCursor);
@@ -1734,9 +1886,7 @@ static inline void ViewportHook_Impl(GLVIEWPORTPROC next, GLint x, GLint y, GLsi
     const uint64_t hookSequence = NextGlStateHookSequence();
     g_pendingViewportRestore.active = false;
 
-    // Lock-free read of transition snapshot
-    const ViewportTransitionSnapshot& transitionSnap =
-        g_viewportTransitionSnapshots[g_viewportTransitionSnapshotIndex.load(std::memory_order_acquire)];
+    const ViewportTransitionGeometry transitionSnap = GetViewportTransitionGeometry();
     bool isTransitionActive = transitionSnap.active;
     bool hideAnimationsInGame = false;
     if (isTransitionActive) {
@@ -2092,9 +2242,10 @@ static void AttemptHookGlBlitNamedFramebufferViaGlew() {
     s_hooked.store(true, std::memory_order_release);
 }
 
+// Minecraft presents with a blit to the window since 1.21.2. From 1.21.5 on it uses glBlitNamedFramebuffer when the
+// driver has direct state access, and glBlitFramebuffer otherwise.
 static bool ShouldRetargetMinecraftBlitFramebuffer(GLint readFBO, GLint drawFBO) {
-    const bool establishedBlitPath = IsVersionInRange(g_gameVersion, GameVersion(1, 21, 2), GameVersion(1, 21, 4));
-    return drawFBO == 0 && readFBO != 0 && (establishedBlitPath || IsMinecraft26_2FinalOrNewer(g_gameVersion));
+    return drawFBO == 0 && readFBO != 0 && g_gameVersion >= GameVersion(1, 21, 2);
 }
 
 static bool GetNamedFramebufferColorAttachmentSize(GLuint framebuffer, int& outWidth, int& outHeight);
@@ -2330,15 +2481,6 @@ static BOOL SetCursorPosHook_Impl(SETCURSORPOSPROC next, int X, int Y) {
 
     if (guiOpen) { return TRUE; }
     if (g_isShuttingDown.load()) { return next(X, Y); }
-
-    if (t_sdlGameCursorWarpDepth > 0) {
-        RECT clientRectScreen{};
-        if (!GetWindowClientRectInScreen(hwnd, clientRectScreen)) { return next(X, Y); }
-        int clientX = X - clientRectScreen.left;
-        int clientY = Y - clientRectScreen.top;
-        if (!MapGameClientPointToWindowClient(hwnd, clientX, clientY)) { return next(X, Y); }
-        return next(clientRectScreen.left + clientX, clientRectScreen.top + clientY);
-    }
 
     return next(X, Y);
 }
@@ -2632,6 +2774,24 @@ void hkglfwWindowHint(int hint, int value) {
     if (oglfwWindowHint) oglfwWindowHint(hint, value);
 }
 
+static HWND FindGameWindow();
+static void AdoptExistingGlfwWindow(HMODULE glfw, HWND hwnd);
+static void AdoptExistingSdlWindow(HMODULE sdl, HWND hwnd);
+
+// Mods create worker and tool windows next to the game's. The window Toolscreen renders in is subclassed, so keep that
+// one for as long as it lives.
+static bool IsRenderedGameWindow(HWND hwnd) {
+    return hwnd && hwnd == g_subclassedHwnd.load(std::memory_order_acquire) && IsWindow(hwnd);
+}
+
+// A replacement window created before the rendered one was destroyed was not tracked then, so pick it up now.
+static void AdoptRemainingGameWindow() {
+    const HWND hwnd = FindGameWindow();
+    if (!hwnd) return;
+    AdoptExistingGlfwWindow(GlfwModule::FindForWindow(hwnd), hwnd);
+    AdoptExistingSdlWindow(GetModuleHandleW(L"SDL3.dll"), hwnd);
+}
+
 // GLFW creates Minecraft's native window before either the legacy WGL context
 // or the 26.2 Vulkan device/surface.  Capturing it here is the common,
 // version-independent readiness boundary.  Do not initialize rendering or
@@ -2646,6 +2806,7 @@ void* hkglfwCreateWindow(int width, int height, const char* title, void* monitor
         bool noApi = false;
         {
             std::lock_guard<std::mutex> lock(g_glfwWindowStateMutex);
+            if (IsRenderedGameWindow(g_glfwWindowState.hwnd)) return window;
             noApi = g_glfwWindowState.pendingNoApi;
         }
         TrackGlfwWindow(window, hwnd, noApi, GetCurrentThreadId());
@@ -2663,6 +2824,7 @@ void hkglfwDestroyWindow(void* window) {
     }
     ClearTrackedGlfwWindow(window, hwnd);
     if (oglfwDestroyWindow) oglfwDestroyWindow(window);
+    if (hwnd) AdoptRemainingGameWindow();
 }
 
 static bool TryInstallGlfwHooks(HMODULE glfw) {
@@ -2694,14 +2856,10 @@ static bool TryInstallGlfwHooks(HMODULE glfw) {
     g_glfwGetWindowAttribProc.store(reinterpret_cast<GLFWGETWINDOWATTRIBPROC>(GetProcAddress(glfw, "glfwGetWindowAttrib")),
                                     std::memory_order_release);
     CreateHookOrDie(GetProcAddress(glfw, "glfwDestroyWindow"), &hkglfwDestroyWindow, &oglfwDestroyWindow, "glfwDestroyWindow");
-    if (g_minHookEnabled.load(std::memory_order_acquire) && MH_EnableHook(createWindow) != MH_OK) {
-        Log("ERROR: Failed to enable late glfwCreateWindow hook.");
-        return false;
-    }
-    // MH_EnableHook(MH_ALL_HOOKS) will enable these during initial startup.
-    // Once startup completed, enable the remaining per-function hooks too.
+    // InstallGameWindowHooks enables these during initial startup.
+    // Once startup completed, enable them here.
     if (g_minHookEnabled.load(std::memory_order_acquire)) {
-        MH_EnableHook(MH_ALL_HOOKS);
+        EnableCreatedHooks();
     }
     g_glfwHooksInstalled.store(true, std::memory_order_release);
     LogCategory("init", "[WINDOW] Installed GLFW create-window readiness hook.");
@@ -2804,7 +2962,9 @@ void hkglfwSetCursor(void* window, void* cursor) {
     if (oglfwSetCursor) { oglfwSetCursor(window, cursor); }
 }
 
+static constexpr uint64_t SDL_WINDOW_FULLSCREEN_FLAG = 0x0000000000000001ull;
 static constexpr uint64_t SDL_WINDOW_OPENGL_FLAG = 0x0000000000000002ull;
+static constexpr uint64_t SDL_WINDOW_BORDERLESS_FLAG = 0x0000000000000010ull;
 static constexpr uint64_t SDL_WINDOW_VULKAN_FLAG = 0x0000000010000000ull;
 static constexpr const char* SDL_PROP_WINDOW_WIN32_HWND = "SDL.window.win32.hwnd";
 
@@ -2868,6 +3028,14 @@ static void TrackSdlWindowFromHandle(void* window) {
     }
 }
 
+static void TrackCreatedSdlWindow(void* window) {
+    {
+        std::lock_guard<std::mutex> lock(g_sdlWindowStateMutex);
+        if (IsRenderedGameWindow(g_sdlWindowState.hwnd)) return;
+    }
+    TrackSdlWindowFromHandle(window);
+}
+
 static void ClearTrackedSdlWindow(void* window, HWND hwnd = NULL) {
     std::lock_guard<std::mutex> lock(g_sdlWindowStateMutex);
     if (g_sdlWindowState.window != window || (hwnd && g_sdlWindowState.hwnd != hwnd)) return;
@@ -2893,13 +3061,13 @@ void ClearCapturedSdlWindow(HWND destroyedHwnd) {
 
 void* hkSdlCreateWindow(const char* title, int width, int height, uint64_t flags) {
     void* window = oSdlCreateWindow ? oSdlCreateWindow(title, width, height, flags) : nullptr;
-    if (window) TrackSdlWindowFromHandle(window);
+    if (window) TrackCreatedSdlWindow(window);
     return window;
 }
 
 void* hkSdlCreateWindowWithProperties(SDLPROPERTIESID properties) {
     void* window = oSdlCreateWindowWithProperties ? oSdlCreateWindowWithProperties(properties) : nullptr;
-    if (window) TrackSdlWindowFromHandle(window);
+    if (window) TrackCreatedSdlWindow(window);
     return window;
 }
 
@@ -2911,19 +3079,61 @@ void hkSdlDestroyWindow(void* window) {
     }
     ClearTrackedSdlWindow(window, hwnd);
     if (oSdlDestroyWindow) oSdlDestroyWindow(window);
+    if (hwnd) AdoptRemainingGameWindow();
+}
+
+// Minecraft places the mouse in the size it renders at: in its center when it grabs or releases the mouse and, from 26.4 on,
+// after every resize too. In a mode larger than the window that point can lie outside the window. SDL keeps it as it is,
+// decides at the next click that the mouse left the window, and sends clicks and movement without a window from then on,
+// which Minecraft ignores. So SDL gets the matching point of the real window, and the game gets its own point back in the
+// events. The last point the game asked for. Only used on the thread that handles the game's window.
+static std::optional<std::pair<float, float>> s_sdlGameMousePoint;
+
+static void WarpSdlMouseToGamePoint(void* window, float x, float y) {
+    s_sdlGameMousePoint = { x, y };
+    float windowX = x;
+    float windowY = y;
+    int mappedX = static_cast<int>(x);
+    int mappedY = static_cast<int>(y);
+    const HWND hwnd = g_minecraftHwnd.load(std::memory_order_relaxed);
+    if (hwnd && MapGameClientPointToWindowClient(hwnd, mappedX, mappedY) &&
+        (mappedX != static_cast<int>(x) || mappedY != static_cast<int>(y))) {
+        windowX = static_cast<float>(mappedX);
+        windowY = static_cast<float>(mappedY);
+    }
+
+    int width = 0;
+    int height = 0;
+    if (g_nativeCursorGrabbed.load(std::memory_order_acquire) && sdlGetWindowSizeProc && sdlGetWindowSizeProc(window, &width, &height) &&
+        width > 0 && height > 0 &&
+        (windowX < 0.0f || windowY < 0.0f || windowX >= static_cast<float>(width) || windowY >= static_cast<float>(height))) {
+        windowX = static_cast<float>(width) / 2.0f;
+        windowY = static_cast<float>(height) / 2.0f;
+    }
+
+    ScopedSdlGameMousePoint gamePoint(x, y);
+    oSdlWarpMouseInWindow(window, windowX, windowY);
 }
 
 static bool ApplySdlRelativeMouseMode_Impl(SDLSETWINDOWRELATIVEMOUSEMODE next, void* window, bool enabled) {
     if (!next) return false;
     const bool previous = g_nativeCursorGrabbed.load(std::memory_order_acquire);
+    // Leaving relative mode puts the cursor at SDL's own mouse position.
+    std::optional<ScopedSdlGameMousePoint> gamePoint;
+    if (!enabled && previous && s_sdlGameMousePoint && oSdlWarpMouseInWindow) {
+        WarpSdlMouseToGamePoint(window, s_sdlGameMousePoint->first, s_sdlGameMousePoint->second);
+        gamePoint.emplace(s_sdlGameMousePoint->first, s_sdlGameMousePoint->second);
+    }
     g_nativeCursorGrabbed.store(enabled, std::memory_order_release);
     g_capturingMousePos.store(enabled ? CapturingState::DISABLED : CapturingState::NORMAL, std::memory_order_release);
-    // Leaving relative mode warps the cursor back to SDL's game-space mouse position.
-    if (!enabled) ++t_sdlGameCursorWarpDepth;
     const bool result = next(window, enabled);
-    if (!enabled) --t_sdlGameCursorWarpDepth;
+    gamePoint.reset();
     g_capturingMousePos.store(CapturingState::NONE, std::memory_order_release);
     if (!result) g_nativeCursorGrabbed.store(previous, std::memory_order_release);
+    // The point from before the grab may have been outside the window.
+    if (result && enabled && !previous && s_sdlGameMousePoint && oSdlWarpMouseInWindow) {
+        WarpSdlMouseToGamePoint(window, s_sdlGameMousePoint->first, s_sdlGameMousePoint->second);
+    }
     return result;
 }
 
@@ -2943,34 +3153,61 @@ bool hkSdlSetWindowRelativeMouseMode(void* window, bool enabled) {
 
 void hkSdlWarpMouseInWindow(void* window, float x, float y) {
     if (!oSdlWarpMouseInWindow) return;
-    ++t_sdlGameCursorWarpDepth;
-    oSdlWarpMouseInWindow(window, x, y);
-    --t_sdlGameCursorWarpDepth;
+    WarpSdlMouseToGamePoint(window, x, y);
 }
 
+// Minecraft 26.x asks for the cursor's screen position when a screen opens, and takes its distance from the window's corner
+// for a point in the size it renders at. Without this the first click lands there until the mouse moves.
+uint32_t hkSdlGetGlobalMouseState(float* x, float* y) {
+    if (!oSdlGetGlobalMouseState) return 0;
+    const uint32_t buttons = oSdlGetGlobalMouseState(x, y);
+    const HWND hwnd = g_minecraftHwnd.load(std::memory_order_relaxed);
+    RECT client{};
+    if (!x || !y || g_isShuttingDown.load() || g_nativeCursorGrabbed.load(std::memory_order_acquire) || !hwnd ||
+        GetWindowThreadProcessId(hwnd, nullptr) != GetCurrentThreadId() || !GetWindowClientRectInScreen(hwnd, client)) {
+        return buttons;
+    }
+    const int windowX = static_cast<int>(*x) - client.left;
+    const int windowY = static_cast<int>(*y) - client.top;
+    int gameX = windowX;
+    int gameY = windowY;
+    if (MapWindowClientPointToGameClient(hwnd, gameX, gameY) && (gameX != windowX || gameY != windowY)) {
+        *x = static_cast<float>(client.left + gameX);
+        *y = static_cast<float>(client.top + gameY);
+    }
+    return buttons;
+}
+
+// Minecraft 26.3 leaves the grabbed mouse where it is when the window changes size, which can be outside a smaller window.
+static void KeepGrabbedSdlMouseInWindow(void* window) {
+    if (g_nativeCursorGrabbed.load(std::memory_order_acquire) && s_sdlGameMousePoint && oSdlWarpMouseInWindow) {
+        WarpSdlMouseToGamePoint(window, s_sdlGameMousePoint->first, s_sdlGameMousePoint->second);
+    }
+}
+
+bool hkSdlSetWindowFullscreenMode(void* window, const void* mode);
+bool hkSdlSetWindowSize(void* window, int width, int height);
+
 // The mouse sensitivity multiplier in effect: a sensitivity hotkey's temporary override, else the current mode's
-// override, else the global setting.
-static void ResolveMouseSensitivity(float& sensitivityX, float& sensitivityY) {
+// override, else the global setting. The exact flags say which rounding goes with each value.
+static void ResolveMouseSensitivity(float& sensitivityX, float& sensitivityY, bool& exactX, bool& exactY) {
     sensitivityX = 1.0f;
     sensitivityY = 1.0f;
+    exactX = true;
+    exactY = true;
     {
         std::lock_guard<std::mutex> lock(g_tempSensitivityMutex);
         if (g_tempSensitivityOverride.active) {
             sensitivityX = g_tempSensitivityOverride.sensitivityX;
             sensitivityY = g_tempSensitivityOverride.sensitivityY;
+            exactX = g_tempSensitivityOverride.exactX;
+            exactY = g_tempSensitivityOverride.exactY;
             return;
         }
     }
 
-    const ViewportTransitionSnapshot& transitionSnap =
-        g_viewportTransitionSnapshots[g_viewportTransitionSnapshotIndex.load(std::memory_order_acquire)];
-
     std::string modeId;
-    if (transitionSnap.active) {
-        modeId = transitionSnap.toModeId;
-    } else {
-        modeId = GetPublishedCurrentModeId();
-    }
+    if (!GetViewportTransitionTargetModeId(modeId)) { modeId = GetPublishedCurrentModeId(); }
 
     auto inputCfgSnap = GetConfigSnapshot();
     const ModeConfig* mode = inputCfgSnap ? GetModeFromSnapshotOrFallback(*inputCfgSnap, modeId) : nullptr;
@@ -2978,13 +3215,19 @@ static void ResolveMouseSensitivity(float& sensitivityX, float& sensitivityY) {
         if (mode->separateXYSensitivity) {
             sensitivityX = mode->modeSensitivityX;
             sensitivityY = mode->modeSensitivityY;
+            exactX = mode->modeSensitivityXExact;
+            exactY = mode->modeSensitivityYExact;
         } else {
             sensitivityX = mode->modeSensitivity;
             sensitivityY = mode->modeSensitivity;
+            exactX = mode->modeSensitivityExact;
+            exactY = mode->modeSensitivityExact;
         }
     } else if (inputCfgSnap) {
         sensitivityX = inputCfgSnap->mouseSensitivity;
         sensitivityY = inputCfgSnap->mouseSensitivity;
+        exactX = inputCfgSnap->mouseSensitivityExact;
+        exactY = inputCfgSnap->mouseSensitivityExact;
     }
 }
 
@@ -3033,7 +3276,9 @@ static void ApplySensitivityToSdlMotion(void* event) {
     if (!g_nativeCursorGrabbed.load(std::memory_order_acquire)) return;
     float sensitivityX = 1.0f;
     float sensitivityY = 1.0f;
-    ResolveMouseSensitivity(sensitivityX, sensitivityY);
+    bool exactX = true;
+    bool exactY = true;
+    ResolveMouseSensitivity(sensitivityX, sensitivityY, exactX, exactY);
     if (sensitivityX == 1.0f && sensitivityY == 1.0f) return;
     auto* motion = static_cast<SdlMouseMotionEventCompat*>(event);
     motion->xrel *= sensitivityX;
@@ -3056,6 +3301,7 @@ static bool ToolscreenSdlEventFilter(void* userdata, void* event) {
         ShouldBlockSdlEventWhileGuiOpen(*static_cast<const uint32_t*>(event))) {
         return false;
     }
+    if (ShouldHideSdlMouseEventFromGame(event)) return false;
     if (event) {
         const uint32_t type = *static_cast<const uint32_t*>(event);
         // SDL_EVENT_MOUSE_MOTION, SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_EVENT_MOUSE_BUTTON_UP
@@ -3127,9 +3373,14 @@ static bool TryInstallSdlHooks(HMODULE sdl) {
                     &oSdlSetWindowRelativeMouseMode, "SDL_SetWindowRelativeMouseMode");
     CreateHookOrDie(GetProcAddress(sdl, "SDL_WarpMouseInWindow"), &hkSdlWarpMouseInWindow, &oSdlWarpMouseInWindow,
                     "SDL_WarpMouseInWindow");
+    CreateHookOrDie(GetProcAddress(sdl, "SDL_GetGlobalMouseState"), &hkSdlGetGlobalMouseState, &oSdlGetGlobalMouseState,
+                    "SDL_GetGlobalMouseState");
+    CreateHookOrDie(GetProcAddress(sdl, "SDL_SetWindowFullscreenMode"), &hkSdlSetWindowFullscreenMode, &oSdlSetWindowFullscreenMode,
+                    "SDL_SetWindowFullscreenMode");
+    CreateHookOrDie(GetProcAddress(sdl, "SDL_SetWindowSize"), &hkSdlSetWindowSize, &oSdlSetWindowSize, "SDL_SetWindowSize");
 
     if (g_minHookEnabled.load(std::memory_order_acquire)) {
-        MH_EnableHook(MH_ALL_HOOKS);
+        EnableCreatedHooks();
     }
     InstallSdlGuiInputFilter(sdl);
     g_sdlHooksInstalled.store(true, std::memory_order_release);
@@ -3236,6 +3487,26 @@ bool GetSdlWindowUnitsPerClientPixel(HWND hwnd, int clientWidth, int clientHeigh
     return true;
 }
 
+// The last size queued for the SDL window. Only used on that window's thread.
+struct LastSdlPush {
+    uint64_t generation = 0;
+    int width = 0, height = 0, clientWidth = 0, clientHeight = 0;
+    int logicalWidth = 0, logicalHeight = 0;
+};
+static LastSdlPush s_lastSdlPush;
+
+// Makes the next PushSdlGameWindowResize queue its size even if it is the same, for when Minecraft may have dropped the last
+// one. False if hwnd is not the tracked SDL window.
+bool ForgetLastSdlGameWindowResize(HWND hwnd) {
+    void* window = nullptr;
+    HWND trackedHwnd = NULL;
+    uint64_t generation = 0;
+    bool noApi = false;
+    if (!GetTrackedSdlWindow(window, trackedHwnd, generation, noApi) || trackedHwnd != hwnd) return false;
+    s_lastSdlPush = {};
+    return true;
+}
+
 bool PushSdlGameWindowResize(HWND hwnd, int width, int height, int clientWidth, int clientHeight) {
     if (!sdlPushEventProc || !sdlGetWindowIdProc || width <= 0 || height <= 0) return false;
 
@@ -3271,18 +3542,14 @@ bool PushSdlGameWindowResize(HWND hwnd, int width, int height, int clientWidth, 
 
     // Every framebuffer event makes Minecraft reconfigure its surface (a full
     // Vulkan swapchain rebuild), so skip repeats that change nothing.
-    struct LastPush {
-        uint64_t generation = 0;
-        int width = 0, height = 0, clientWidth = 0, clientHeight = 0;
-    };
-    static LastPush s_lastPush;
-    if (s_lastPush.generation == generation && s_lastPush.width == width && s_lastPush.height == height &&
-        s_lastPush.clientWidth == clientWidth && s_lastPush.clientHeight == clientHeight) {
+    if (s_lastSdlPush.generation == generation && s_lastSdlPush.width == width && s_lastSdlPush.height == height &&
+        s_lastSdlPush.clientWidth == clientWidth && s_lastSdlPush.clientHeight == clientHeight) {
         return true;
     }
 
     const uint32_t windowId = sdlGetWindowIdProc(window);
     if (windowId == 0) return false;
+    KeepGrabbedSdlMouseInWindow(window);
 
     SdlWindowEventCompat event{};
     event.window.type = SDL_EVENT_WINDOW_RESIZED_TYPE;
@@ -3302,16 +3569,155 @@ bool PushSdlGameWindowResize(HWND hwnd, int width, int height, int clientWidth, 
         Log("[WINDOW] Failed to queue SDL resize events for " + std::to_string(width) + "x" + std::to_string(height) + ".");
         return false;
     }
-    s_lastPush = { generation, width, height, clientWidth, clientHeight };
+    s_lastSdlPush = { generation, width, height, clientWidth, clientHeight, logicalWidth, logicalHeight };
     return true;
+}
+
+// Minecraft remembers the last size it was sent as its windowed size when it goes fullscreen. After
+// PushSdlGameWindowResize that is the mode size, so keep the real one beside it. Only used on the SDL window's thread.
+struct SdlWindowedSize {
+    uint64_t generation = 0;
+    int width = 0, height = 0;
+    int gameWidth = 0, gameHeight = 0;
+    bool borderless = false; // Minecraft went into borderless fullscreen and has not left fullscreen since
+};
+static SdlWindowedSize s_sdlWindowedSize;
+static thread_local bool t_sdlGameSizesWindow = false;
+
+// True while Minecraft 26.x itself sets the size of its window.
+bool IsSdlGameSizingWindow() { return t_sdlGameSizesWindow; }
+
+static void RememberSdlWindowedSize(void* window) {
+    void* trackedWindow = nullptr;
+    HWND hwnd = NULL;
+    uint64_t generation = 0;
+    bool noApi = false;
+    if (!GetTrackedSdlWindow(trackedWindow, hwnd, generation, noApi) || trackedWindow != window) return;
+
+    // Going from one kind of fullscreen to the other: the size from before the first one still counts.
+    if (s_sdlWindowedSize.generation == generation && s_sdlWindowedSize.borderless) return;
+    if (!sdlGetWindowFlagsProc || (sdlGetWindowFlagsProc(window) & SDL_WINDOW_FULLSCREEN_FLAG) != 0) return;
+
+    s_sdlWindowedSize = {};
+    int width = 0;
+    int height = 0;
+    if (s_lastSdlPush.generation != generation || !sdlGetWindowSizeProc || !sdlGetWindowSizeProc(window, &width, &height)) return;
+    s_sdlWindowedSize = { generation, width, height, s_lastSdlPush.logicalWidth, s_lastSdlPush.logicalHeight };
+}
+
+// Minecraft 26.x calls this first when it goes fullscreen, borderless or exclusive, and never when it leaves.
+bool hkSdlSetWindowFullscreenMode(void* window, const void* mode) {
+    RememberSdlWindowedSize(window);
+    return oSdlSetWindowFullscreenMode && oSdlSetWindowFullscreenMode(window, mode);
+}
+
+// Minecraft 26.x sizes its window to go borderless fullscreen and to get its windowed size back.
+bool hkSdlSetWindowSize(void* window, int width, int height) {
+    if (!oSdlSetWindowSize) return false;
+
+    void* trackedWindow = nullptr;
+    HWND hwnd = NULL;
+    uint64_t generation = 0;
+    bool noApi = false;
+    if (!GetTrackedSdlWindow(trackedWindow, hwnd, generation, noApi) || trackedWindow != window) {
+        return oSdlSetWindowSize(window, width, height);
+    }
+
+    if (sdlGetWindowFlagsProc && (sdlGetWindowFlagsProc(window) & SDL_WINDOW_BORDERLESS_FLAG) != 0) {
+        s_sdlWindowedSize.generation = generation;
+        s_sdlWindowedSize.borderless = true;
+    } else {
+        const SdlWindowedSize windowed = std::exchange(s_sdlWindowedSize, {});
+        const auto cfg = GetConfigSnapshot();
+        // Window.allowedWindowMinSize raises the remembered size to at least 320x240.
+        if (windowed.generation == generation && windowed.gameWidth > 0 && cfg && cfg->restoreWindowedModeOnFullscreenExit &&
+            width == (std::max)(windowed.gameWidth, 320) && height == (std::max)(windowed.gameHeight, 240) &&
+            (width != windowed.width || height != windowed.height)) {
+            Log("[WINDOW] Restoring the " + std::to_string(windowed.width) + "x" + std::to_string(windowed.height) +
+                " window after fullscreen instead of the mode size " + std::to_string(width) + "x" + std::to_string(height) + ".");
+            width = windowed.width;
+            height = windowed.height;
+        }
+    }
+
+    t_sdlGameSizesWindow = true;
+    const bool result = oSdlSetWindowSize(window, width, height);
+    t_sdlGameSizesWindow = false;
+    return result;
+}
+
+#ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
+// Where a stand-in for SDL3 last put the mouse, and the point its events gave the game. As in SDL3, nothing keeps the mouse
+// inside the window.
+std::pair<float, float> g_sdlMouseForTest;
+std::pair<float, float> g_sdlMouseEventForTest;
+static void RecordSdlMouseEventForTest() {
+    g_sdlMouseEventForTest = g_sdlMouseForTest;
+    (void)TryGetSdlTranslatedMousePoint(g_sdlMouseEventForTest.first, g_sdlMouseEventForTest.second);
+}
+
+// Stands in for SDL3 with hwnd as the game window, which is also its SDL window. NULL goes back to no SDL window.
+void SetSdlGameWindowForTest(HWND hwnd, bool (*pushEvent)(void* event)) {
+    sdlPushEventProc = hwnd ? pushEvent : nullptr;
+    sdlGetWindowIdProc = hwnd ? +[](void*) -> uint32_t { return 1; } : nullptr;
+    sdlGetWindowSizeProc = hwnd ? +[](void* window, int* width, int* height) {
+        RECT client{};
+        if (!GetClientRect(static_cast<HWND>(window), &client)) return false;
+        *width = client.right;
+        *height = client.bottom;
+        return true;
+    } : nullptr;
+    sdlGetWindowFlagsProc = hwnd ? +[](void* window) -> uint64_t {
+        return (GetWindowLongPtrW(static_cast<HWND>(window), GWL_STYLE) & WS_CAPTION) == WS_CAPTION ? 0 : SDL_WINDOW_BORDERLESS_FLAG;
+    } : nullptr;
+    oSdlWarpMouseInWindow = hwnd ? +[](void*, float x, float y) {
+        g_sdlMouseForTest = { x, y };
+        RecordSdlMouseEventForTest();
+    } : nullptr;
+    oSdlGetGlobalMouseState = hwnd ? +[](float* x, float* y) -> uint32_t {
+        POINT point{ static_cast<LONG>(g_sdlMouseForTest.first), static_cast<LONG>(g_sdlMouseForTest.second) };
+        ClientToScreen(g_minecraftHwnd.load(), &point);
+        *x = static_cast<float>(point.x);
+        *y = static_cast<float>(point.y);
+        return 0;
+    } : nullptr;
+    oSdlSetWindowRelativeMouseMode = hwnd ? +[](void*, bool enabled) {
+        if (!enabled) RecordSdlMouseEventForTest(); // SDL warps the cursor when it lets the mouse go
+        return true;
+    } : nullptr;
+    oSdlSetWindowFullscreenMode = hwnd ? +[](void*, const void*) { return true; } : nullptr;
+    oSdlSetWindowSize = hwnd ? +[](void* window, int width, int height) {
+        const HWND target = static_cast<HWND>(window);
+        RECT rect{ 0, 0, width, height };
+        AdjustWindowRectEx(&rect, static_cast<DWORD>(GetWindowLongPtrW(target, GWL_STYLE)), FALSE,
+                           static_cast<DWORD>(GetWindowLongPtrW(target, GWL_EXSTYLE)));
+        return SetWindowPos(target, NULL, 0, 0, rect.right - rect.left, rect.bottom - rect.top,
+                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) != FALSE;
+    } : nullptr;
+    if (hwnd) {
+        (void)TrackSdlWindow(hwnd, hwnd, false, GetCurrentThreadId());
+    } else {
+        std::lock_guard<std::mutex> lock(g_sdlWindowStateMutex);
+        g_sdlWindowState = {};
+    }
+}
+#endif
+
+static bool HasWindowClass(HWND hwnd, const wchar_t* expected) {
+    wchar_t className[64]{};
+    return GetClassNameW(hwnd, className, static_cast<int>(std::size(className))) && wcscmp(className, expected) == 0;
+}
+
+// LWJGL 2's Display, used before Minecraft 1.13. It has no GLFW or SDL window to track.
+static bool IsLegacyLwjglWindow(HWND hwnd) {
+    DWORD pid = 0;
+    return hwnd && GetWindowThreadProcessId(hwnd, &pid) != 0 && pid == GetCurrentProcessId() && HasWindowClass(hwnd, L"LWJGL");
 }
 
 // Top-level window classes that belong to the game itself: GLFW (LWJGL 3),
 // SDL3, and LWJGL 2's Display.
 static bool IsGameWindowClass(HWND hwnd) {
-    wchar_t className[64]{};
-    if (!GetClassNameW(hwnd, className, static_cast<int>(std::size(className)))) return false;
-    return wcscmp(className, L"GLFW30") == 0 || wcscmp(className, L"SDL_app") == 0 || wcscmp(className, L"LWJGL") == 0;
+    return HasWindowClass(hwnd, L"GLFW30") || HasWindowClass(hwnd, L"SDL_app") || HasWindowClass(hwnd, L"LWJGL");
 }
 
 static HWND FindGameWindow() {
@@ -3336,6 +3742,28 @@ static HWND FindGameWindow() {
     return search.visible ? search.visible : search.hidden;
 }
 
+// Scales one axis of a raw mouse delta, carrying the fraction that does not fit into this event to the next one.
+// Without exact this is what older versions did, which the values they saved are tuned to: rounding leaves a remainder
+// against the movement, and the next event drops it.
+LONG ScaleRawMouseDelta(LONG delta, float sensitivity, float& remainder, bool exact) {
+    // Prevent stale remainder from one direction delaying opposite-direction output.
+    const bool positive = exact ? (delta * sensitivity > 0.0f) : (delta > 0);
+    if (delta != 0 && remainder != 0.0f && (positive != (remainder > 0.0f))) { remainder = 0.0f; }
+
+    remainder += delta * sensitivity;
+    // Truncating keeps the remainder in the direction of the movement, so it is not dropped above.
+    const float whole = exact ? std::trunc(remainder) : std::round(remainder);
+    // The float value of LONG_MAX is one more than a LONG can hold.
+    if (whole >= static_cast<float>(LONG_MAX) || whole <= static_cast<float>(LONG_MIN)) {
+        remainder = 0.0f;
+        return whole > 0.0f ? LONG_MAX : LONG_MIN;
+    }
+
+    const LONG output = static_cast<LONG>(whole);
+    remainder -= static_cast<float>(output);
+    return output;
+}
+
 static UINT GetRawInputDataHook_Impl(GETRAWINPUTDATAPROC next, HRAWINPUT hRawInput, UINT uiCommand, LPVOID pData, PUINT pcbSize,
                                     UINT cbSizeHeader) {
     if (!next) return static_cast<UINT>(-1);
@@ -3357,52 +3785,35 @@ static UINT GetRawInputDataHook_Impl(GETRAWINPUTDATAPROC next, HRAWINPUT hRawInp
     if (raw->header.dwType == RIM_TYPEMOUSE) {
         float sensitivityX = 1.0f;
         float sensitivityY = 1.0f;
-        ResolveMouseSensitivity(sensitivityX, sensitivityY);
+        bool exactX = true;
+        bool exactY = true;
+        ResolveMouseSensitivity(sensitivityX, sensitivityY, exactX, exactY);
 
         if (!(raw->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
             static float xAccum = 0.0f;
             static float yAccum = 0.0f;
             static float lastSensitivityX = 1.0f;
             static float lastSensitivityY = 1.0f;
+            static bool lastExactX = true;
+            static bool lastExactY = true;
             static bool hasLastSensitivity = false;
 
             const bool sensitivityChanged = !hasLastSensitivity || (std::fabs(sensitivityX - lastSensitivityX) > 0.000001f) ||
-                                          (std::fabs(sensitivityY - lastSensitivityY) > 0.000001f);
+                                          (std::fabs(sensitivityY - lastSensitivityY) > 0.000001f) || exactX != lastExactX ||
+                                          exactY != lastExactY;
             if (sensitivityChanged) {
                 xAccum = 0.0f;
                 yAccum = 0.0f;
                 lastSensitivityX = sensitivityX;
                 lastSensitivityY = sensitivityY;
+                lastExactX = exactX;
+                lastExactY = exactY;
                 hasLastSensitivity = true;
             }
 
-            const LONG rawX = raw->data.mouse.lLastX;
-            const LONG rawY = raw->data.mouse.lLastY;
-
-            // Prevent stale remainder from one direction delaying opposite-direction output.
-            if (rawX != 0 && xAccum != 0.0f && ((rawX > 0) != (xAccum > 0.0f))) { xAccum = 0.0f; }
-            if (rawY != 0 && yAccum != 0.0f && ((rawY > 0) != (yAccum > 0.0f))) { yAccum = 0.0f; }
-
             if (sensitivityX != 1.0f || sensitivityY != 1.0f) {
-                xAccum += rawX * sensitivityX;
-                yAccum += rawY * sensitivityY;
-
-                float roundedX = std::round(xAccum);
-                float roundedY = std::round(yAccum);
-
-                if (roundedX > static_cast<float>(LONG_MAX)) roundedX = static_cast<float>(LONG_MAX);
-                if (roundedX < static_cast<float>(LONG_MIN)) roundedX = static_cast<float>(LONG_MIN);
-                if (roundedY > static_cast<float>(LONG_MAX)) roundedY = static_cast<float>(LONG_MAX);
-                if (roundedY < static_cast<float>(LONG_MIN)) roundedY = static_cast<float>(LONG_MIN);
-
-                LONG outputX = static_cast<LONG>(roundedX);
-                LONG outputY = static_cast<LONG>(roundedY);
-
-                xAccum -= static_cast<float>(outputX);
-                yAccum -= static_cast<float>(outputY);
-
-                raw->data.mouse.lLastX = outputX;
-                raw->data.mouse.lLastY = outputY;
+                raw->data.mouse.lLastX = ScaleRawMouseDelta(raw->data.mouse.lLastX, sensitivityX, xAccum, exactX);
+                raw->data.mouse.lLastY = ScaleRawMouseDelta(raw->data.mouse.lLastY, sensitivityY, yAccum, exactY);
             } else {
                 // No scaling: avoid carrying stale fractional remainder across future overrides.
                 xAccum = 0.0f;
@@ -3444,8 +3855,7 @@ static bool ResolvePresentedGameViewportGeometry(int& outModeWidth,
                                                  int& outStretchY,
                                                  int& outStretchWidth,
                                                  int& outStretchHeight) {
-    const ViewportTransitionSnapshot& transitionSnap =
-        g_viewportTransitionSnapshots[g_viewportTransitionSnapshotIndex.load(std::memory_order_acquire)];
+    const ViewportTransitionGeometry transitionSnap = GetViewportTransitionGeometry();
     bool hideAnimationsInGame = false;
     if (transitionSnap.active) {
         auto hookConfigSnap = GetConfigSnapshot();
@@ -3820,6 +4230,51 @@ static void RestoreGLStateNoThrow(const GLState& s) {
     }
 }
 
+// Called once per frame on the render thread, right before the game presents. Returns the time spent waiting.
+std::chrono::duration<double, std::milli> LimitFrameRate(int targetFPS) {
+    if (targetFPS > 0 && g_highResTimer) {
+        PROFILE_SCOPE_CAT("FPS Limit Sleep", "Timing");
+
+        const double targetFrameTimeUs = 1000000.0 / targetFPS;
+        const bool isHighFPS = targetFPS > 500;
+
+        std::lock_guard<std::mutex> lock(g_fpsLimitMutex);
+
+        auto targetTime = g_lastFrameEndTime + std::chrono::microseconds(static_cast<long long>(targetFrameTimeUs));
+        auto now = std::chrono::high_resolution_clock::now();
+
+        if (now < targetTime) {
+            auto timeToWaitUs = std::chrono::duration_cast<std::chrono::microseconds>(targetTime - now).count();
+
+            if (isHighFPS) {
+                if (timeToWaitUs > 1000) {
+                    // The due time is in 100 ns units, so this waits a tenth of the time. Keep it: the schedule then runs about
+                    // ten waits ahead, which evens out late timer wake-ups and short spikes.
+                    LARGE_INTEGER dueTime;
+                    dueTime.QuadPart = -static_cast<LONGLONG>(timeToWaitUs);
+
+                    if (SetWaitableTimer(g_highResTimer, &dueTime, 0, NULL, NULL, FALSE)) {
+                        WaitForSingleObject(g_highResTimer, 1000);
+                    }
+                }
+            } else {
+                if (timeToWaitUs > 10) {
+                    LARGE_INTEGER dueTime;
+                    dueTime.QuadPart = -static_cast<LONGLONG>(timeToWaitUs * 10LL);
+
+                    if (SetWaitableTimer(g_highResTimer, &dueTime, 0, NULL, NULL, FALSE)) { WaitForSingleObject(g_highResTimer, 1000); }
+                }
+            }
+
+            g_lastFrameEndTime = targetTime;
+            return std::chrono::high_resolution_clock::now() - now;
+        } else {
+            g_lastFrameEndTime = now;
+        }
+    }
+    return {};
+}
+
 static BOOL SwapBuffersHook_Impl(WGLSWAPBUFFERS next, HDC hDc) {
     if (!next) return FALSE;
 
@@ -3913,7 +4368,10 @@ static BOOL SwapBuffersHook_Impl(WGLSWAPBUFFERS next, HDC hDc) {
                 }
             }
         }
-        if (!trackedWindow || !trackedHwnd || trackedNoApi || WindowFromDC(hDc) != trackedHwnd) return next(hDc);
+        const HWND swapHwnd = WindowFromDC(hDc);
+        const bool isTrackedWindow = trackedWindow && trackedHwnd && !trackedNoApi && swapHwnd == trackedHwnd;
+        const bool isLegacyLwjglWindow = !trackedWindow && IsLegacyLwjglWindow(swapHwnd);
+        if (!isTrackedWindow && !isLegacyLwjglWindow) return next(hDc);
 
         {
             std::lock_guard<std::mutex> openGlLock(g_openGlInitializationMutex);
@@ -4063,18 +4521,15 @@ static BOOL SwapBuffersHook_Impl(WGLSWAPBUFFERS next, HDC hDc) {
             SubclassGameWindow(hwnd);
         }
         ApplyPendingInitialInputState(hwnd);
+        ProcessDeferredConfigSave();
 
         {
             bool showTextureGrid = frameCfg.debug.showTextureGrid;
             ModeViewportInfo viewport = GetCurrentModeViewport();
-            // Store texture grid state so the render thread can start an ImGui frame for text labels
+            // The grid is drawn with the other ImGui content, where the game's GL state is saved and restored
             g_showTextureGrid.store(showTextureGrid, std::memory_order_relaxed);
             g_textureGridModeWidth.store(viewport.width, std::memory_order_relaxed);
             g_textureGridModeHeight.store(viewport.height, std::memory_order_relaxed);
-            if (showTextureGrid && g_glInitialized.load(std::memory_order_acquire) && g_solidColorProgram != 0) {
-                PROFILE_SCOPE_CAT("Texture Grid Overlay", "Debug");
-                RenderTextureGridOverlay(true, viewport.width, viewport.height);
-            }
         }
 
         const int fullW = GetCachedWindowWidth(), fullH = GetCachedWindowHeight();
@@ -4187,6 +4642,7 @@ static BOOL SwapBuffersHook_Impl(WGLSWAPBUFFERS next, HDC hDc) {
 
         bool isEyeZoom = modeToRender->id == "EyeZoom";
         bool shouldRenderGui = g_showGui.load();
+        if (!shouldRenderGui) { SaveConfigAfterGuiClose(); }
 
         bool isTransitioningFromEyeZoom = false;
         int eyeZoomAnimatedViewportX = -1;
@@ -4331,53 +4787,18 @@ static BOOL SwapBuffersHook_Impl(WGLSWAPBUFFERS next, HDC hDc) {
 
         g_isTransitioningMode = false;
 
-        int targetFPS = 0;
-        { targetFPS = frameCfg.fpsLimit; }
-
-        if (targetFPS > 0 && g_highResTimer) {
-            PROFILE_SCOPE_CAT("FPS Limit Sleep", "Timing");
-
-            const double targetFrameTimeUs = 1000000.0 / targetFPS;
-            const bool isHighFPS = targetFPS > 500;
-
-            std::lock_guard<std::mutex> lock(g_fpsLimitMutex);
-
-            auto targetTime = g_lastFrameEndTime + std::chrono::microseconds(static_cast<long long>(targetFrameTimeUs));
-            auto now = std::chrono::high_resolution_clock::now();
-
-            if (now < targetTime) {
-                auto timeToWaitUs = std::chrono::duration_cast<std::chrono::microseconds>(targetTime - now).count();
-
-                if (isHighFPS) {
-                    if (timeToWaitUs > 1000) {
-                        LARGE_INTEGER dueTime;
-                        dueTime.QuadPart = -static_cast<LONGLONG>(timeToWaitUs);
-
-                        if (SetWaitableTimer(g_highResTimer, &dueTime, 0, NULL, NULL, FALSE)) {
-                            WaitForSingleObject(g_highResTimer, 1000);
-                        }
-                    }
-                } else {
-                    if (timeToWaitUs > 10) {
-                        LARGE_INTEGER dueTime;
-                        dueTime.QuadPart = -static_cast<LONGLONG>(timeToWaitUs * 10LL);
-
-                        if (SetWaitableTimer(g_highResTimer, &dueTime, 0, NULL, NULL, FALSE)) { WaitForSingleObject(g_highResTimer, 1000); }
-                    }
-                }
-
-                g_lastFrameEndTime = targetTime;
-            } else {
-                g_lastFrameEndTime = now;
-            }
-        }
+        std::chrono::duration<double, std::milli> waitedMs = LimitFrameRate(frameCfg.fpsLimit);
 
         if (IsModeTransitionActive()) {
             PROFILE_SCOPE_CAT("Mode Transition Animation", "SwapBuffers");
             UpdateModeTransition();
         }
 
-        if (frameCfg.debug.delayRenderingUntilFinished) { glFinish(); }
+        if (frameCfg.debug.delayRenderingUntilFinished) {
+            const auto finishStartTime = std::chrono::high_resolution_clock::now();
+            glFinish();
+            waitedMs += std::chrono::high_resolution_clock::now() - finishStartTime;
+        }
 
         SyncLegacyLwjglRequestedResizeOnSwapThread(hwnd);
 
@@ -4389,7 +4810,7 @@ static BOOL SwapBuffersHook_Impl(WGLSWAPBUFFERS next, HDC hDc) {
         std::chrono::duration<double, std::milli> swapDuration = swapEndTime - swapStartTime;
         g_originalFrameTimeMs = swapDuration.count();
 
-        std::chrono::duration<double, std::milli> fp_ms = swapStartTime - startTime;
+        std::chrono::duration<double, std::milli> fp_ms = swapStartTime - startTime - waitedMs;
         g_lastFrameTimeMs = fp_ms.count();
 
         // Update last frame mode ID for next frame's viewport calculations (lock-free)
@@ -4523,12 +4944,83 @@ FARPROC WINAPI hkGetProcAddress(HMODULE module, LPCSTR name) {
 
 static constexpr auto kGameWindowHookDelay = std::chrono::seconds(2);
 
+// Runs one part of the startup. An exception that leaves DllMain or a thread ends the game.
+template <typename Step> static void RunStartupStep(const char* name, Step&& step) {
+    const auto report = [name](const char* reason) {
+        const std::string message = std::string("[STARTUP] ERROR: ") + name + " failed: " + SanitizePathForDisplay(std::string(reason));
+        Log(message);
+        FlushLogsBestEffort(500);
+        if (!logFile.is_open()) { OutputDebugStringA(("Toolscreen: " + message + "\n").c_str()); }
+    };
+    try {
+        step();
+    } catch (const std::exception& e) {
+        try { report(e.what()); } catch (...) {}
+    } catch (...) {
+        try { report("unknown error"); } catch (...) {}
+    }
+}
+
+static void LoadConfigAndTexts() {
+    RunStartupStep("Loading the config", [] { LoadConfig(); });
+    RunStartupStep("Loading the texts", [] {
+        LoadLangs();
+        LogCategory("init", "Languages list loaded.");
+
+        if (LoadTranslationOrEnglish(g_config.lang)) {
+            LogCategory("init", "Loaded translations for language: " + g_config.lang);
+        }
+    });
+}
+
+static void StartConfigThreads() {
+    RunStartupStep("Starting the overlay threads", [] {
+        if (g_config.ninjabrainOverlay.enabled) {
+            StartNinjabrainClient();
+        }
+
+        StartWindowCaptureThread();
+        StartBrowserOverlayThread();
+    });
+}
+
+// Set by DllMain when another program kept the config from being read. The game cannot load a DLL or start a thread
+// while DllMain waits, so the hook thread loads the config instead. No game-window hook, and so nothing that uses the
+// config, exists before that. g_configLoadFailed is set meanwhile, which keeps the defaults from being saved.
+static std::string g_heldConfigFile;
+
+static bool HoldConfigLoadIfNeeded() {
+    constexpr ULONGLONG kMaxWaitMs = 100;
+    const ULONGLONG start = GetTickCount64();
+    RunStartupStep("Checking the config files", [] { g_heldConfigFile = FindHeldConfigFile(); });
+    while (!g_heldConfigFile.empty() && GetTickCount64() - start < kMaxWaitMs) {
+        Sleep(5);
+        RunStartupStep("Checking the config files", [] { g_heldConfigFile = FindHeldConfigFile(); });
+    }
+    if (g_heldConfigFile.empty()) return false;
+    Log("[STARTUP] Another program is using " + g_heldConfigFile + ", or it cannot be read. The config loads once it can be read.");
+    g_configLoadFailed = true;
+    return true;
+}
+
+// The last attempt, right before the hooks are installed, waits as long as LoadConfig does and then shows its error.
+static void LoadHeldConfig(bool lastAttempt) {
+    if (g_heldConfigFile.empty() || (!lastAttempt && !FindHeldConfigFile().empty())) return;
+    g_heldConfigFile.clear();
+    g_configLoadFailed = false;
+    LoadConfigAndTexts();
+    StartConfigThreads();
+}
+
 // Blocks until one game window has existed continuously for
 // kGameWindowHookDelay. A window that disappears early (such as a bootstrap
 // window) restarts the wait. Returns the window, or NULL on shutdown.
 static HWND WaitForStableGameWindow() {
     HWND tracked = NULL;
-    auto firstSeen = std::chrono::steady_clock::now();
+    const auto waitStart = std::chrono::steady_clock::now();
+    auto firstSeen = waitStart;
+    int windowsLogged = 0;
+    bool warned = false;
     while (!g_stopHookCompat.load(std::memory_order_acquire) && !g_isShuttingDown.load(std::memory_order_acquire)) {
         const bool trackedAlive = tracked && IsWindow(tracked);
         if (!trackedAlive || !IsWindowVisible(tracked)) {
@@ -4537,9 +5029,18 @@ static HWND WaitForStableGameWindow() {
             if (candidate != tracked && (!trackedAlive || (candidate && IsWindowVisible(candidate)))) {
                 tracked = candidate;
                 firstSeen = std::chrono::steady_clock::now();
-                if (tracked) LogCategory("init", "[WINDOW] Game window found; waiting 2s before installing hooks.");
+                if (tracked && windowsLogged++ < 5) {
+                    wchar_t className[64]{};
+                    GetClassNameW(tracked, className, 64);
+                    Log("[STARTUP] Game window found (class " + WideToUtf8(className) + "); waiting 2s before installing hooks.");
+                }
             }
         }
+        if (!tracked && !warned && std::chrono::steady_clock::now() - waitStart >= std::chrono::seconds(60)) {
+            warned = true;
+            Log("[STARTUP] WARNING: No game window after 60s. The overlay starts when one opens.");
+        }
+        LoadHeldConfig(false);
         if (tracked && std::chrono::steady_clock::now() - firstSeen >= kGameWindowHookDelay) {
             return tracked;
         }
@@ -4555,7 +5056,7 @@ static void InstallGameWindowHooks(HWND gameWindow) {
 
     HMODULE hOpenGL32 = GetModuleHandle(L"opengl32.dll");
     HMODULE hUser32 = GetModuleHandle(L"user32.dll");
-    HMODULE hGlfw = GetModuleHandle(L"glfw.dll");
+    HMODULE hGlfw = GlfwModule::FindForWindow(gameWindow);
     HMODULE hSdl = GetModuleHandle(L"SDL3.dll");
     HMODULE hKernel32 = GetModuleHandle(L"kernel32.dll");
 
@@ -4621,14 +5122,14 @@ static void InstallGameWindowHooks(HWND gameWindow) {
                     "WARNING: glBlitFramebuffer not found in opengl32.dll - will attempt to hook via WGL/GLEW after context init");
     }
 
-    if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
-        Log("ERROR: MH_EnableHook(MH_ALL_HOOKS) failed!");
-        return;
+    for (int attempt = 0; !EnableCreatedHooks(); ++attempt) {
+        if (attempt == 3) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
     g_minHookEnabled.store(true, std::memory_order_release);
     // Close the GetModuleHandle/LoadLibrary-hook handoff: GLFW may have
     // loaded after the first probe but before these loader hooks went live.
-    if (HMODULE lateGlfw = GetModuleHandleW(L"glfw.dll")) {
+    if (HMODULE lateGlfw = GlfwModule::FindForWindow(gameWindow)) {
         TryInstallGlfwHooks(lateGlfw);
         AdoptExistingGlfwWindow(lateGlfw, gameWindow);
     }
@@ -4638,12 +5139,188 @@ static void InstallGameWindowHooks(HWND gameWindow) {
     }
 
     g_gameWindowHooksReady.store(true, std::memory_order_release);
-    LogCategory("init", "Game-window hooks enabled.");
+    const size_t failedHooks = g_failedHookCount;
+    Log("[STARTUP] Game-window hooks enabled" + (failedHooks ? ", " + std::to_string(failedHooks) + " failed." : std::string(".")));
 }
 
-BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved) {
+static void HookThreadMain() {
+    const HWND gameWindow = WaitForStableGameWindow();
+    if (!gameWindow) return;
+    LoadHeldConfig(true);
+    InstallGameWindowHooks(gameWindow);
+    GameTest::StartRunner(gameWindow);
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    int hookRetriesLeft = 5;
+    while (!g_stopHookCompat.load(std::memory_order_acquire) && !g_isShuttingDown.load(std::memory_order_acquire)) {
+        // Another program may have been changing the same function at that moment.
+        if (g_failedHookCount > 0 && hookRetriesLeft-- > 0) { EnableCreatedHooks(); }
+        HookChain::RefreshAllThirdPartyHookChains();
+        VulkanHooks::WarnIfGameVulkanWasMissed(IsTrackedGlfwNoApiWindow() || IsTrackedSdlNoApiWindow(),
+                                               std::chrono::steady_clock::now());
+        LwjglThreadGuard::Restore();
+
+        for (int i = 0; i < 20; i++) {
+            if (g_stopHookCompat.load(std::memory_order_acquire) || g_isShuttingDown.load(std::memory_order_acquire)) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
+}
+
+static uint64_t FileTimeNow() {
+    FILETIME now{};
+    GetSystemTimePreciseAsFileTime(&now);
+    return (static_cast<uint64_t>(now.dwHighDateTime) << 32) | now.dwLowDateTime;
+}
+
+static uint64_t ProcessStartFileTime() {
+    FILETIME start{}, exit{}, kernel{}, user{};
+    GetProcessTimes(GetCurrentProcess(), &start, &exit, &kernel, &user);
+    return (static_cast<uint64_t>(start.dwHighDateTime) << 32) | start.dwLowDateTime;
+}
+
+// Programs started from the game inherit the Vulkan layer variables, so the Vulkan loader loads this DLL into them too.
+bool ShouldStayInertInProcess(const std::wstring& layerHostPid, DWORD ownPid, const std::wstring& exeName, bool hasJvm) {
+    return !layerHostPid.empty() && layerHostPid != std::to_wstring(ownPid) && !hasJvm && _wcsicmp(exeName.c_str(), L"java.exe") != 0 &&
+           _wcsicmp(exeName.c_str(), L"javaw.exe") != 0;
+}
+
+static bool g_inertInThisProcess = false;
+
+// Tells a second copy that this one checks for other copies. Versions without this export start in any case.
+extern "C" __declspec(dllexport) void ToolscreenAllowsOneCopyPerProcess() {}
+
+static HANDLE g_activeCopyMarker = NULL; // Windows closes it when the process ends.
+
+// Two injectors can load Toolscreen from different folders. Both copies would hook and draw, so the later one stays inactive.
+// Returns the path of the copy that is already there, or an empty string.
+std::wstring FindActiveCopy(HMODULE self, HANDLE& marker) {
+    const std::wstring name = L"Local\\ToolscreenActiveCopy-" + std::to_wstring(GetCurrentProcessId());
+    marker = CreateMutexW(NULL, FALSE, name.c_str());
+    const bool markerTaken = marker != NULL && GetLastError() == ERROR_ALREADY_EXISTS;
+
+    HMODULE modules[1024];
+    DWORD bytes = 0;
+    if (!EnumProcessModules(GetCurrentProcess(), modules, sizeof(modules), &bytes)) { bytes = 0; }
+    const size_t count = (std::min<size_t>)(bytes / sizeof(HMODULE), std::size(modules));
+    std::wstring other;
+    for (size_t i = 0; i < count && other.empty(); ++i) {
+        if (modules[i] == self) continue;
+        const bool hasCheck = GetProcAddress(modules[i], "ToolscreenAllowsOneCopyPerProcess") != nullptr;
+        wchar_t path[MAX_PATH]{};
+        GetModuleFileNameW(modules[i], path, MAX_PATH);
+        const wchar_t* leaf = wcsrchr(path, L'\\');
+        // Another new copy that is still waiting to start does not have the marker, and will stay inactive itself.
+        if (hasCheck ? markerTaken : (leaf && _wcsicmp(leaf + 1, L"Toolscreen.dll") == 0)) { other = path; }
+    }
+    if (markerTaken && other.empty()) { other = L"unknown path"; }
+    if (!other.empty() && marker) {
+        CloseHandle(marker);
+        marker = NULL;
+    }
+    return other;
+}
+
+// The active copy keeps latest.log open, so this copy writes a log of its own next to it.
+static void LogInactiveCopy(HMODULE self, const std::wstring& other) {
+    wchar_t path[MAX_PATH]{};
+    GetModuleFileNameW(self, path, MAX_PATH);
+    const std::string message = "[STARTUP] This copy of Toolscreen v" + GetToolscreenVersionString() + " (" +
+                                WideToUtf8(SanitizePathForDisplay(std::wstring(path))) +
+                                ") stays inactive, because another copy is already running in this game: " +
+                                WideToUtf8(SanitizePathForDisplay(other));
+    OutputDebugStringA(("Toolscreen: " + message + "\n").c_str());
+    const std::wstring toolscreenPath = GetToolscreenPath();
+    LogSession session;
+    if (toolscreenPath.empty() || !AcquireLatestLogSession(toolscreenPath + L"\\logs", session)) return;
+    std::ofstream(std::filesystem::path(session.logFilePath), std::ios::binary) << BuildLogSessionHeader(session) << message << "\n";
+    ReleaseLatestLogSession(session);
+}
+
+static void OpenLatestLog() {
+    g_toolscreenPath = GetToolscreenPath();
+    if (!g_toolscreenPath.empty()) {
+        std::wstring logsDir = g_toolscreenPath + L"\\logs";
+        std::wstring latestLogPath = logsDir + L"\\latest.log";
+
+        if (GetFileAttributesW(latestLogPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            HANDLE hFile =
+                CreateFileW(latestLogPath.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hFile != INVALID_HANDLE_VALUE) {
+                FILETIME lastWriteTime;
+                if (GetFileTime(hFile, NULL, NULL, &lastWriteTime)) {
+                    FILETIME localFileTime;
+                    FileTimeToLocalFileTime(&lastWriteTime, &localFileTime);
+                    SYSTEMTIME st;
+                    FileTimeToSystemTime(&localFileTime, &st);
+
+                    WCHAR timestamp[32];
+                    swprintf_s(timestamp, L"%04d%02d%02d_%02d%02d%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+
+                    std::wstring archivedLogPath = logsDir + L"\\" + timestamp + L".log";
+
+                    CloseHandle(hFile);
+
+                    if (GetFileAttributesW(archivedLogPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                        for (int counter = 1; counter < 100; counter++) {
+                            std::wstring altPath = logsDir + L"\\" + timestamp + L"_" + std::to_wstring(counter) + L".log";
+                            if (GetFileAttributesW(altPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                                archivedLogPath = altPath;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (!MoveFileW(latestLogPath.c_str(), archivedLogPath.c_str())) {
+                        Log("WARNING: Could not rename old log to " + WideToUtf8(archivedLogPath) +
+                            ", error code: " + std::to_string(GetLastError()));
+                    } else {
+                        // The managed log worker owns compression lifetime;
+                        // do not leave detached code running across DLL unload.
+                        QueueArchivedLogCompression(archivedLogPath);
+                    }
+                } else {
+                    CloseHandle(hFile);
+                }
+            }
+        }
+
+        if (AcquireLatestLogSession(logsDir, g_logSession)) {
+            {
+                std::lock_guard<std::mutex> lock(g_logFileMutex);
+                logFile.open(std::filesystem::path(g_logSession.logFilePath), std::ios_base::out | std::ios_base::trunc);
+                if (logFile.is_open()) {
+                    logFile << BuildLogSessionHeader(g_logSession);
+                    logFile.flush();
+                }
+            }
+
+            if (logFile.is_open()) {
+                StartLogThread();
+            } else {
+                ReleaseLatestLogSession(g_logSession);
+            }
+        }
+
+        g_modeFilePath = g_toolscreenPath + L"\\mode.txt";
+    }
+}
+
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved) try {
+    if (g_inertInThisProcess) return TRUE;
     if (ul_reason_for_call == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
+        wchar_t exePath[MAX_PATH]{};
+        GetModuleFileNameW(NULL, exePath, MAX_PATH);
+        g_inertInThisProcess = ShouldStayInertInProcess(GetEnvironmentVariableWide(VulkanHooks::kLayerHostPidVariable), GetCurrentProcessId(),
+                                                        std::filesystem::path(exePath).filename().wstring(), GetModuleHandleW(L"jvm.dll") != NULL);
+        if (g_inertInThisProcess) return TRUE;
+        if (const std::wstring other = FindActiveCopy(hModule, g_activeCopyMarker); !other.empty()) {
+            g_inertInThisProcess = true;
+            LogInactiveCopy(hModule, other);
+            return TRUE;
+        }
+        const uint64_t attachStart = FileTimeNow();
+        LwjglThreadGuard::Start();
         GameTest::InitializeFromEnvironment();
         GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)DllMain,
                            &g_hModule);
@@ -4667,80 +5344,19 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             Log("Warning: Failed to create high-resolution waitable timer. FPS limiting may be less precise.");
         }
 
-        g_toolscreenPath = GetToolscreenPath();
-        if (!g_toolscreenPath.empty()) {
-            std::wstring logsDir = g_toolscreenPath + L"\\logs";
-            std::wstring latestLogPath = logsDir + L"\\latest.log";
-
-            if (GetFileAttributesW(latestLogPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                HANDLE hFile =
-                    CreateFileW(latestLogPath.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-                if (hFile != INVALID_HANDLE_VALUE) {
-                    FILETIME lastWriteTime;
-                    if (GetFileTime(hFile, NULL, NULL, &lastWriteTime)) {
-                        FILETIME localFileTime;
-                        FileTimeToLocalFileTime(&lastWriteTime, &localFileTime);
-                        SYSTEMTIME st;
-                        FileTimeToSystemTime(&localFileTime, &st);
-
-                        WCHAR timestamp[32];
-                        swprintf_s(timestamp, L"%04d%02d%02d_%02d%02d%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-
-                        std::wstring archivedLogPath = logsDir + L"\\" + timestamp + L".log";
-
-                        CloseHandle(hFile);
-
-                        if (GetFileAttributesW(archivedLogPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                            for (int counter = 1; counter < 100; counter++) {
-                                std::wstring altPath = logsDir + L"\\" + timestamp + L"_" + std::to_wstring(counter) + L".log";
-                                if (GetFileAttributesW(altPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
-                                    archivedLogPath = altPath;
-                                    break;
-                                }
-                            }
-                        }
-
-                        if (!MoveFileW(latestLogPath.c_str(), archivedLogPath.c_str())) {
-                            Log("WARNING: Could not rename old log to " + WideToUtf8(archivedLogPath) +
-                                ", error code: " + std::to_string(GetLastError()));
-                        } else {
-                            // The managed log worker owns compression lifetime;
-                            // do not leave detached code running across DLL unload.
-                            QueueArchivedLogCompression(archivedLogPath);
-                        }
-                    } else {
-                        CloseHandle(hFile);
-                    }
-                }
-            }
-
-            if (AcquireLatestLogSession(logsDir, g_logSession)) {
-                {
-                    std::lock_guard<std::mutex> lock(g_logFileMutex);
-                    logFile.open(std::filesystem::path(g_logSession.logFilePath), std::ios_base::out | std::ios_base::trunc);
-                    if (logFile.is_open()) {
-                        logFile << BuildLogSessionHeader(g_logSession);
-                        logFile.flush();
-                    }
-                }
-
-                if (logFile.is_open()) {
-                    StartLogThread();
-                } else {
-                    ReleaseLatestLogSession(g_logSession);
-                }
-            }
-
-            g_modeFilePath = g_toolscreenPath + L"\\mode.txt";
-        }
+        RunStartupStep("Opening the log", [] { OpenLatestLog(); });
+        if (!logFile.is_open()) { OutputDebugStringA("Toolscreen: Could not open a log file in the toolscreen folder.\n"); }
         LogCategory("init", "--- DLL instance attached ---");
         LogVersionInfo();
         if (g_toolscreenPath.empty()) { Log("FATAL: Could not get toolscreen directory."); }
         
-        g_gameVersion = GetGameVersionFromCommandLine();
+        RunStartupStep("Detecting the game version", [] { g_gameVersion = GetGameVersionFromCommandLine(); });
         // Layer activation is capability-based: it is inert for OpenGL-only
         // clients and works when a launcher omits a Minecraft version flag.
-        VulkanHooks::EnableProcessLocalObsRedirectLayer(hModule);
+        RunStartupStep("Enabling the Vulkan layer", [hModule] {
+            // On failure its newest line says why.
+            if (!VulkanHooks::EnableProcessLocalObsRedirectLayer(hModule)) { LogLastHeldInitLine(); }
+        });
         GameVersion minVersion(1, 16, 1);
         GameVersion maxVersion(1, 18, 2);
 
@@ -4759,16 +5375,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             LogCategory("init", "No game version detected from command line.");
         }
 
-        LoadConfig();
-
-        LoadLangs();
-        LogCategory("init", "Languages list loaded.");
-
-        if (!LoadTranslation(g_config.lang)) {
-            Log("FATAL: Could not load translations of " + g_config.lang);
-            return TRUE;
-        }
-        LogCategory("init", "Loaded translations for language: " + g_config.lang);
+        const bool configHeld = HoldConfigLoadIfNeeded();
+        if (!configHeld) { LoadConfigAndTexts(); }
 
         WCHAR dir[MAX_PATH];
         if (GetCurrentDirectoryW(MAX_PATH, dir) > 0) {
@@ -4796,19 +5404,23 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
         // Use std::thread instead of CreateThread to ensure proper CRT per-thread
         // initialization (locale facets, errno, etc.). CreateThread skips CRT init which
-        g_monitorThread = std::thread([]() { FileMonitorThread(nullptr); });
-        g_imageMonitorThread = std::thread([]() { ImageMonitorThread(nullptr); });
-        if (g_config.ninjabrainOverlay.enabled) {
-            StartNinjabrainClient();
-        }
-
-        StartWindowCaptureThread();
-        StartBrowserOverlayThread();
+        RunStartupStep("Starting the monitor threads", [] {
+            g_monitorThread = std::thread([]() { FileMonitorThread(nullptr); });
+            g_imageMonitorThread = std::thread([]() {
+                // Opens every installed font, so it must not hold up DllMain.
+                RunStartupStep("Loading the system fonts", [] { LoadSystemFontAssets(); });
+                ImageMonitorThread(nullptr);
+            });
+        });
+        if (!configHeld) { StartConfigThreads(); }
 
         if (MH_Initialize() != MH_OK) {
             Log("ERROR: MH_Initialize() failed!");
             return TRUE;
         }
+        // Before the hooks become independent: its two hooks only work as a pair.
+        VulkanHooks::HookLoadedVulkanLoader();
+        KeepHooksIndependent();
 
         // Vulkan context capture is the one hook that must run before the game
         // window exists: LWJGL resolves vkGetInstanceProcAddr and creates its
@@ -4822,32 +5434,26 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         } else {
             LogCategory("init", "Vulkan capture hook enabled; remaining hooks wait for the game window.");
         }
-        VulkanHooks::InstallIfAvailable();
 
         // Waits for the game window, installs the remaining hooks, then
         // periodically detects third-party detours (prolog or IAT) and chains behind them.
         g_stopHookCompat.store(false, std::memory_order_release);
         g_hookCompatThread = std::thread([]() {
-            const HWND gameWindow = WaitForStableGameWindow();
-            if (!gameWindow) return;
-            InstallGameWindowHooks(gameWindow);
-            GameTest::StartRunner(gameWindow);
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            while (!g_stopHookCompat.load(std::memory_order_acquire) && !g_isShuttingDown.load(std::memory_order_acquire)) {
-                HookChain::RefreshAllThirdPartyHookChains();
-                VulkanHooks::InstallIfAvailable();
-
-                for (int i = 0; i < 20; i++) {
-                    if (g_stopHookCompat.load(std::memory_order_acquire) || g_isShuttingDown.load(std::memory_order_acquire)) break;
-                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                }
-            }
+            _set_se_translator(SEHTranslator);
+            RunStartupStep("The hook thread", [] { HookThreadMain(); });
         });
 
-        // Save the original Windows mouse speed so we can restore it on exit
-        SaveOriginalWindowsMouseSpeed();
+        RunStartupStep("Reading the input settings", [] {
+            const InputSettingOverride::Lock lock;
+            RestoreAbandonedInputSettings();
 
-        SaveOriginalKeyRepeatSettings();
+            // Save the original Windows mouse speed so we can restore it on exit
+            SaveOriginalWindowsMouseSpeed();
+
+            SaveOriginalKeyRepeatSettings();
+        });
+        Log("[STARTUP] Loaded " + std::to_string(static_cast<int64_t>(attachStart - ProcessStartFileTime()) / 10000) + "ms after the game process started, in " +
+            std::to_string(static_cast<int64_t>(FileTimeNow() - attachStart) / 10000) + "ms.");
 
     } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
         // We should do MINIMAL cleanup here. Windows will automatically clean up:
@@ -4886,6 +5492,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             GameTest::RecordDetachComplete();
             return TRUE;
         }
+
+        LwjglThreadGuard::Stop();
 
         // Stop monitoring threads
         g_stopMonitoring = true;
@@ -4935,6 +5543,14 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         }
 
         ReleaseLatestLogSession(g_logSession);
+        if (g_activeCopyMarker) {
+            CloseHandle(g_activeCopyMarker);
+            g_activeCopyMarker = NULL;
+        }
     }
+    return TRUE;
+} catch (...) {
+    // An exception that leaves DllMain ends the game. FALSE would unload the DLL under its running threads.
+    RunStartupStep(ul_reason_for_call == DLL_PROCESS_ATTACH ? "Starting Toolscreen" : "Stopping Toolscreen", [] { throw; });
     return TRUE;
 }

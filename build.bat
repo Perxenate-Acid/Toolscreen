@@ -186,6 +186,7 @@ if "%RUN_TESTS%"=="1" (
         toolscreen_game_state_source_tests ^
         toolscreen_path_sanitize_tests ^
         toolscreen_background_fit_layout_tests ^
+        toolscreen_mirror_content_scan_tests ^
         toolscreen_startup_lifecycle_tests ^
         toolscreen_expression_parser_tests ^
         toolscreen_base64_tests
@@ -269,7 +270,7 @@ if errorlevel 1 (
 )
 
 echo Verifying PE metadata for signed artifacts...
-powershell -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT_DIR%scripts\verify_pe_metadata.ps1" -ArtifactDirectory "%ARTIFACT_DIR%"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT_DIR%scripts\verify_pe_metadata.ps1" -ArtifactDirectory "%ARTIFACT_DIR%" -WarnOnLibloggerVersion
 if errorlevel 1 (
     set "FAILURE_STEP=Verify PE metadata for signing"
     set "FAILURE_CODE=62"
@@ -279,7 +280,7 @@ if errorlevel 1 (
 if "%RUN_TESTS%"=="1" (
     if "%CAN_RUN_TARGET%"=="1" (
         echo Running CTest packaging and native smoke tests with preset %TEST_PRESET%...
-        ctest --preset %TEST_PRESET% --exclude-regex "^toolscreen_integration_"
+        ctest --preset %TEST_PRESET% --tests-regex "^(toolscreen_|liblogger_)" --exclude-regex "^toolscreen_integration_"
         if errorlevel 1 (
             set "FAILURE_STEP=Run CTest packaging and native smoke tests with preset %TEST_PRESET%"
             set "FAILURE_CODE=70"

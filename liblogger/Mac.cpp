@@ -40,7 +40,7 @@ struct ModuleInfo {
 using PtrJNI_GetCreatedJavaVMs = jint(JNICALL*)(JavaVM**, jsize, jsize*);
 
 #ifndef LIBLOGGER_VERSION_STR
-#define LIBLOGGER_VERSION_STR "1.1.1"
+#define LIBLOGGER_VERSION_STR "1.1.2"
 #endif
 static constexpr std::string_view kLibLoggerVersion = LIBLOGGER_VERSION_STR;
 static constexpr uintmax_t kMaxAnalyzedModuleSize = 512ULL * 1024ULL * 1024ULL;
@@ -563,8 +563,10 @@ static bool IsValidSha512(const std::string& hash) {
 }
 
 static void LogModuleToMinecraft(const ModuleInfo& info) {
+	std::string hash = info.hash;
+	std::replace(hash.begin(), hash.end(), ' ', '_'); // Failure texts must stay one field.
 	const std::string formattedMessage =
-		"moduleLoaded " + Base64Encode(info.path) + " " + info.hash + " " +
+		"moduleLoaded " + Base64Encode(info.path) + " " + hash + " " +
 		Base64Encode(info.signerName) + " " + EncodeImportsList(info.importedModules);
 	LogToMinecraft(formattedMessage);
 }
