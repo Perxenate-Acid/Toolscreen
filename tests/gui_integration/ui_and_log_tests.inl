@@ -322,6 +322,155 @@ void RunProfilerUnspecifiedBreakdownTest(TestRunMode runMode = TestRunMode::Auto
     threadBuffer.isRenderThread = wasRenderThread;
 }
 
+// The game frame stayed in the window's corner on 1.17 to 1.21.1 when a mod such as Sodium left a texture bound.
+void RunHookPresentViewportIgnoresBoundTextureTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    for (const GameVersion& version : { GameVersion(1, 16, 1), GameVersion(1, 17, 1), GameVersion(1, 18, 2), GameVersion(1, 19, 4),
+                                        GameVersion(1, 20, 6), GameVersion(1, 21, 1), GameVersion(26, 2, 0) }) {
+        const std::string label = std::to_string(version.major) + "." + std::to_string(version.minor) + "." + std::to_string(version.patch);
+        Expect(IsMinecraftPresentViewport(version, 0, 0), "Expected the final draw to be recognized on " + label);
+        Expect(IsMinecraftPresentViewport(version, 0, 5), "Expected a bound texture not to hide the final draw on " + label);
+        Expect(!IsMinecraftPresentViewport(version, 3, 0), "Expected offscreen draws to be left alone on " + label);
+    }
+    for (const GameVersion& version : { GameVersion(1, 21, 2), GameVersion(1, 21, 11) }) {
+        Expect(IsMinecraftPresentViewport(version, 0, 0) && !IsMinecraftPresentViewport(version, 0, 5),
+               "Expected versions that blit the frame to keep their rule.");
+    }
+}
+
+void RunProfilerSummaryTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    std::vector<std::pair<std::string, Profiler::ProfileEntry>> entries;
+    const auto add = [&](const char* name, int depth, double average, double peak) {
+        Profiler::ProfileEntry entry;
+        entry.displayName = name;
+        entry.depth = depth;
+        entry.rollingAverageTime = average;
+        entry.maxTimeInLastSecond = peak;
+        entries.emplace_back(name, entry);
+    };
+    add("FPS Limit Sleep", 0, 5.0, 6.0);
+    add("Wrapper", 0, 1.00, 1.2);
+    add("Real Work", 1, 0.98, 1.2);
+    add("Mirrors", 2, 0.60, 0.8);
+    add("Tiny", 2, 0.001, 0.002);
+    add("Unspecified", 2, 0.30, 0.0);
+    add("Rare Hitch", 0, 0.01, 4.0);
+    add("Noise", 0, 0.002, 0.003);
+    add("Mostly Self", 0, 0.20, 0.3);
+    add("Unspecified", 1, 0.18, 0.0);
+
+    const auto names = [](const Profiler::Summary& summary) {
+        std::string joined;
+        for (const auto& row : summary.rows) { joined += std::to_string(row.depth) + row.name + "|"; }
+        return joined;
+    };
+    const Profiler::Summary summary = Profiler::BuildSummary(entries, 10);
+    Expect(names(summary) == "0Real Work|1Mirrors|1Other|0Rare Hitch|0Mostly Self|", "Unexpected profiler summary rows: " + names(summary));
+    Expect(summary.hiddenCount == 2, "Expected the two tiny entries to be counted as hidden.");
+    ExpectFloatNear(static_cast<float>(summary.waitMs), 5.0f, "Expected the FPS limiter to be reported as waiting.");
+    ExpectFloatNear(static_cast<float>(summary.totalMs), 1.212f, "Expected the total to leave out the FPS limiter.");
+
+    const Profiler::Summary capped = Profiler::BuildSummary(entries, 2);
+    Expect(names(capped) == "0Real Work|1Mirrors|", "Expected the row limit to keep the heaviest rows: " + names(capped));
+    Expect(capped.hiddenCount == 4, "Expected each row over the limit to be counted as hidden.");
+    Expect(Profiler::BuildSummary({}, 10).rows.empty(), "Expected no rows without data.");
+
+    // The only named row under "Hook" arrives through a dropped wrapper, and "Hook" still explains its own time.
+    entries.clear();
+    add("Hook", 0, 2.40, 2.5);
+    add("Upload", 1, 2.00, 2.1);
+    add("Generation", 2, 1.99, 2.1);
+    add("Unspecified", 1, 0.40, 0.0);
+    const Profiler::Summary promoted = Profiler::BuildSummary(entries, 10);
+    Expect(names(promoted) == "0Hook|1Generation|1Other|", "Unexpected rows below a dropped wrapper: " + names(promoted));
+
+    entries.clear();
+    add("Vulkan GPU overlay completion", 0, 0.50, 0.6);
+    add("Vulkan GPU final blit", 0, 0.30, 0.4);
+    const Profiler::Summary gpu = Profiler::BuildSummary(entries, 5);
+    Expect(names(gpu) == "0Final blit|", "Unexpected GPU summary rows: " + names(gpu));
+    ExpectFloatNear(static_cast<float>(gpu.totalMs), 0.5f, "Expected the GPU total to be the measured span.");
+}
+
+void RunProfilerExternalTimingTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetGlobalTestState(PrepareCaseDirectory("profiler_external_timing"));
+    Profiler& profiler = Profiler::GetInstance();
+    Profiler::ThreadRingBuffer& threadBuffer = Profiler::GetThreadBuffer();
+    const bool wasRenderThread = threadBuffer.isRenderThread;
+    profiler.Clear();
+    profiler.SetEnabled(true);
+    profiler.MarkAsRenderThread();
+    // The display refreshes once a second, and another test may have refreshed it moments ago.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    {
+        PROFILE_SCOPE("Cpu Scope");
+        profiler.SubmitExternalTiming("Vulkan GPU final blit", 50.0);
+        profiler.SubmitExternalTiming("Vulkan GPU general uploads", 25.0);
+    }
+    profiler.EndFrame();
+    profiler.SetEnabled(false);
+    const auto data = profiler.GetProfileData();
+    profiler.Clear();
+    threadBuffer.isRenderThread = wasRenderThread;
+
+    Expect(data.renderThread.size() == 1 && data.renderThread[0].second.displayName == "Cpu Scope",
+           "Expected GPU timings to leave the CPU scope they were submitted in alone.");
+    Expect(data.renderThread[0].second.rollingAverageTime < 25.0, "Expected the CPU scope not to include GPU time.");
+    Expect(data.gpu.size() == 2, "Expected each GPU timing to have its own entry.");
+}
+
+void RunProfilerFrameAveragesTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetGlobalTestState(PrepareCaseDirectory("profiler_frame_averages"));
+    Profiler& profiler = Profiler::GetInstance();
+    Profiler::ThreadRingBuffer& threadBuffer = Profiler::GetThreadBuffer();
+    const bool wasRenderThread = threadBuffer.isRenderThread;
+    profiler.Clear();
+    profiler.SetEnabled(true);
+    profiler.MarkAsRenderThread();
+    const auto sleepMs = [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
+
+    // Start a fresh window: the first EndFrame a second after the last refresh publishes and resets.
+    sleepMs(1100);
+    profiler.EndFrame();
+    for (int frame = 0; frame < 9; ++frame) {
+        { PROFILE_SCOPE("Every Frame"); }
+        profiler.EndFrame();
+    }
+    sleepMs(1100);
+    {
+        PROFILE_SCOPE("Late Scope");
+        for (int call = 0; call < 4; ++call) {
+            PROFILE_SCOPE("Repeated Call");
+            sleepMs(10);
+        }
+        {
+            Profiler::ScopedPause pause(profiler);
+            sleepMs(200);
+        }
+    }
+    profiler.EndFrame();
+    profiler.SetEnabled(false);
+    const auto data = profiler.GetProfileData();
+    profiler.Clear();
+    threadBuffer.isRenderThread = wasRenderThread;
+
+    const auto find = [&](const std::string& name) {
+        const auto it = std::find_if(data.renderThread.begin(), data.renderThread.end(),
+                                     [&](const auto& item) { return item.second.displayName == name; });
+        Expect(it != data.renderThread.end(), "Expected a profiler entry named " + name);
+        return it->second;
+    };
+    const auto late = find("Late Scope");
+    const auto repeated = find("Repeated Call");
+    Expect(repeated.maxTimeInLastSecond >= 40.0, "Expected the peak to add up all calls of a frame.");
+    ExpectFloatNear(static_cast<float>(repeated.rollingAverageTime * 10.0), static_cast<float>(repeated.maxTimeInLastSecond),
+                    "Expected a scope that ran in one of ten frames to be averaged over all ten.");
+    Expect(late.maxTimeInLastSecond < 200.0, "Expected paused time not to be counted.");
+}
+
 void RunSettingsTabGeneralPopulatedTest(TestRunMode runMode = TestRunMode::Automated) {
     RunPopulatedSettingsTabCase("settings_tab_general_populated", tr("tabs.general"), std::string(), runMode);
 }
@@ -978,18 +1127,14 @@ void RunProfileKeepsOldBehaviorTest(TestRunMode runMode = TestRunMode::Automated
     const float color[3] = { 0.5f, 0.5f, 0.5f };
     SwitchProfile("Copied");
     ExpectSettingsWithOldBehavior(g_config, old, "A copied profile");
-    // From now on this profile shares the sensitivity and the FPS limit with the others that do.
+    // From now on this profile shares the FPS limit with the others that do.
     Expect(UpdateProfileMetadata("Copied", "Copied", color, noInputs), "UpdateProfileMetadata should succeed.");
 
     SwitchProfile("Created");
     ExpectSettingsWithOldBehavior(g_config, old, "A created profile");
-    g_config.mouseSensitivityExact = true;
     g_config.fpsLimitOnVulkan = true;
-    g_config.modes[1].modeSensitivityExact = true;
     std::set<std::string> created = old;
-    for (const std::string& name : { std::string("mouseSensitivity"), std::string("fpsLimit"), "mode " + g_config.modes[1].id }) {
-        created.erase(name);
-    }
+    created.erase("fpsLimit");
     ExpectSettingsWithOldBehavior(g_config, created, "Settings changed in the created profile");
 
     SwitchProfile(kDefaultProfileName);
@@ -3841,13 +3986,12 @@ void RunSettingsHotkeyButtonsTest(TestRunMode runMode = TestRunMode::Automated) 
     SensitivityHotkeyConfig sensitivityHotkey;
     sensitivityHotkey.keys = { 'F' };
     sensitivityHotkey.sensitivity = 0.6f;
-    sensitivityHotkey.sensitivityExact = false;
     g_config.sensitivityHotkeys = { sensitivityHotkey };
 
     DragSettingsControl(window, tr("tabs.hotkeys"), "", "hotkeys.sens_separate_xy");
     const SensitivityHotkeyConfig& edited = g_config.sensitivityHotkeys.front();
     Expect(edited.separateXY, "Expected the click to separate X and Y.");
-    Expect(edited.sensitivityX == 0.6f && edited.sensitivityY == 0.6f && !edited.sensitivityXExact && !edited.sensitivityYExact,
+    Expect(edited.sensitivityX == 0.6f && edited.sensitivityY == 0.6f,
            "Expected X and Y to start with the sensitivity that was in use.");
 
     g_config.hotkeys.front().blockGrabbedMouseButton = false;
@@ -4017,68 +4161,37 @@ void ClickGeneralTabRect(DummyWindow& window, const char* id, const std::string&
     RenderSettingsFrame(window, trc("tabs.general"));
 }
 
-void RunSettingsOldSensitivitiesSwitchOneByOneTest(TestRunMode runMode = TestRunMode::Automated) {
+void RunSettingsSensitivityAboveSliderLimitTest(TestRunMode runMode = TestRunMode::Automated) {
     DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
     if (SkipIfNoModernGuiTestGL(window)) { return; }
-    PrepareDefaultConfigForGui("settings_old_sensitivities_switch_one_by_one", true);
-
-    g_config.mouseSensitivity = 0.6f;
-    g_config.mouseSensitivityExact = false;
-    g_config.fpsLimit = 60;
-    g_config.fpsLimitOnVulkan = false;
-    std::set<std::string> old = { "mouseSensitivity", "fpsLimit" };
-    for (ModeConfig& mode : g_config.modes) {
-        mode.sensitivityOverrideEnabled = true;
-        mode.modeSensitivity = mode.modeSensitivityX = mode.modeSensitivityY = 0.6f;
-        mode.modeSensitivityExact = mode.modeSensitivityXExact = mode.modeSensitivityYExact = false;
-        old.insert({ "mode " + mode.id, "mode " + mode.id + " X", "mode " + mode.id + " Y" });
-    }
-    SensitivityHotkeyConfig sensitivityHotkey;
-    sensitivityHotkey.keys = { 'F' };
-    sensitivityHotkey.sensitivity = 0.6f;
-    sensitivityHotkey.sensitivityExact = false;
-    g_config.sensitivityHotkeys = { sensitivityHotkey };
-    old.insert("sensitivity hotkey " + GetKeyComboString({ 'F' }));
-
-    g_config.basicModeEnabled = false;
-    for (const char* tab : { "tabs.modes", "tabs.hotkeys", "tabs.settings" }) {
-        RenderSettingsFrame(window, trc(tab));
-        RenderSettingsFrame(window, trc(tab));
-    }
-    RenderSettingsFrame(window, trc("tabs.inputs"), trc("inputs.mouse"));
-    RenderSettingsFrame(window, trc("tabs.inputs"), trc("inputs.keyboard"));
+    PrepareDefaultConfigForGui("settings_sensitivity_above_slider_limit", true);
     g_config.basicModeEnabled = true;
-    RenderSettingsFrame(window, trc("tabs.general"));
-    ExpectSettingsWithOldBehavior(g_config, old, "Looking at the settings");
 
-    ClickGeneralTabRect(window, "mouse_sensitivity##globalSensBasic", "global sensitivity");
-    Expect(g_config.mouseSensitivity != 0.6f, "Expected the click to change the global sensitivity.");
-    old.erase("mouseSensitivity");
-    ExpectSettingsWithOldBehavior(g_config, old, "Changing the global sensitivity");
-
-    ClickGeneralTabRect(window, "mouse_sensitivity##eyezoomSensBasic", "EyeZoom sensitivity");
-    Expect(FindModeOrThrow("EyeZoom").modeSensitivity != 0.6f, "Expected the click to change the EyeZoom sensitivity.");
-    old.erase("mode EyeZoom");
-    ExpectSettingsWithOldBehavior(g_config, old, "Changing the EyeZoom sensitivity");
-
-    // A second click in the same place opens the field for typing.
-    for (const auto& [typed, expected] : { std::pair{ "50", 10.0f }, std::pair{ "0", 0.001f }, std::pair{ "-1", 0.001f } }) {
-        ClickGeneralTabRect(window, "mouse_sensitivity##preemptiveSensBasic", "Preemptive sensitivity");
-        ClickGeneralTabRect(window, "mouse_sensitivity##preemptiveSensBasic", "Preemptive sensitivity");
+    const auto type = [&](const char* slider, const char* text) {
+        // A second click in the same place opens the field for typing.
+        ClickGeneralTabRect(window, slider, slider);
+        ClickGeneralTabRect(window, slider, slider);
         ImGuiIO& io = ImGui::GetIO();
-        io.AddInputCharactersUTF8(typed);
+        io.AddInputCharactersUTF8(text);
         RenderSettingsFrame(window, trc("tabs.general"));
-        io.AddKeyEvent(ImGuiKey_Enter, true);
-        RenderSettingsFrame(window, trc("tabs.general"));
-        io.AddKeyEvent(ImGuiKey_Enter, false);
-        RenderSettingsFrame(window, trc("tabs.general"));
-        ExpectFloatNear(FindModeOrThrow("Preemptive").modeSensitivity, expected,
-                        std::string("Expected the typed sensitivity ") + typed + " to be limited.");
+        for (const bool down : { true, false }) {
+            io.AddKeyEvent(ImGuiKey_Enter, down);
+            RenderSettingsFrame(window, trc("tabs.general"));
+        }
         // Keep the next click from counting as part of this double click.
         Sleep(400);
-    }
-    old.erase("mode Preemptive");
-    ExpectSettingsWithOldBehavior(g_config, old, "Changing the Preemptive sensitivity");
+    };
+    type("##globalSensBasic", "50");
+    type("##eyezoomSensBasic", "25");
+    const auto expectTyped = [](const std::string& when) {
+        ExpectFloatNear(g_config.mouseSensitivity, 50.0f, "Expected a global sensitivity above the slider limit " + when + ".");
+        const ModeConfig& mode = FindModeOrThrow("EyeZoom");
+        ExpectFloatNear(mode.modeSensitivity, 25.0f, "Expected a mode sensitivity above the slider limit " + when + ".");
+        Expect(mode.sensitivityOverrideEnabled, "Expected the mode sensitivity to be in use " + when + ".");
+    };
+    expectTyped("after typing it");
+    SaveAndReloadCurrentConfig();
+    expectTyped("after a restart");
 }
 
 void RunSettingsKeyRepeatDragKeepsOtherAutoTest(TestRunMode runMode = TestRunMode::Automated) {

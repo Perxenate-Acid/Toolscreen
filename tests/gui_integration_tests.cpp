@@ -76,6 +76,8 @@ bool GetEffectiveKeyRepeatTimings(int& outStartDelayMs, int& outRepeatDelayMs);
 // Hooks in dllmain.cpp that hook_tests.inl calls directly.
 extern std::atomic<DWORD> g_lastSwapBuffersThreadId;
 extern std::atomic<GLuint> g_lastTrackedGameTextureBindId;
+extern void(WINAPI* oglViewport)(GLint x, GLint y, GLsizei width, GLsizei height);
+void WINAPI hkglViewport(GLint x, GLint y, GLsizei width, GLsizei height);
 extern void(APIENTRY* oglBlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
 extern void* (*oglfwCreateWindow)(int width, int height, const char* title, void* monitor, void* share);
 extern HWND (*glfwGetWin32WindowProc)(void* window);
@@ -95,7 +97,6 @@ void hkSdlWarpMouseInWindow(void* window, float x, float y);
 uint32_t hkSdlGetGlobalMouseState(float* x, float* y);
 bool hkSdlSetWindowFullscreenMode(void* window, const void* mode);
 bool hkSdlSetWindowSize(void* window, int width, int height);
-LONG ScaleRawMouseDelta(LONG delta, float sensitivity, float& remainder, bool exact);
 bool ShouldStayInertInProcess(const std::wstring& layerHostPid, DWORD ownPid, const std::wstring& exeName, bool hasJvm);
 
 GameVersion ParseMinecraftVersionId(const std::string& id);
@@ -533,6 +534,7 @@ bool ContainsFileName(const std::vector<std::string>& fileNames, std::string_vie
 void ResetGlobalTestState(const std::filesystem::path& root) {
     StopNinjabrainClient();
 
+    ResetSettingsWindowPlacementForTest();
     ResetExactKeyboardMessageStateForTest();
     ResetHotkeyRuntimeStateForTest();
     ResetLowLevelExactModifierStateForTest();
@@ -2676,5 +2678,10 @@ template <typename Fn> class ScopeExit {
 #include "gui_integration/ui_and_log_tests.inl"
 #include "gui_integration/hook_tests.inl"
 #include "gui_integration/vulkan_tests.inl"
+#include "gui_integration/ux_rebinds_tests.inl"
+#include "gui_integration/ux_modes_tests.inl"
+#include "gui_integration/ux_mirrors_images_tests.inl"
+#include "gui_integration/ux_windows_browsers_tests.inl"
+#include "gui_integration/ux_shell_tests.inl"
 #include "gui_integration/runner.inl"
 

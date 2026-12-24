@@ -22,15 +22,21 @@ param(
     [string]$BuildDir = "",
     # Defaults to toolscreen_game_test_injector.exe beside the DLL, then in this repo's own build output.
     [string]$InjectorPath = "",
-    # JDK used to run Gradle and the game. Loom 1.18 needs Java 21+.
+    # JDK used to run Gradle and the game. Loom 1.18 needs Java 25+.
     [string]$JavaHome = "",
     # Renderer for 26.x clients (passed as --graphicsBackend). Versions before 26 always use OpenGL.
     [ValidateSet("opengl", "vulkan")]
     [string]$GraphicsBackend = "vulkan",
+    # 26.4+ with Vulkan: turn on Minecraft's "prefer DXGI present" option.
+    [switch]$DxgiPresent,
     # Versions before 26 only: run the game on this LWJGL version instead of its own, e.g. 3.3.3.
     [string]$LwjglVersion = "",
     # Versions before 26 only: make the game load this GLFW file instead of LWJGL's own, e.g. C:\libs\glfw3.dll.
     [string]$GlfwLibrary = "",
+    # Versions before 26 only: load this Sodium version from Modrinth, e.g. mc1.18.2-0.4.1.
+    [string]$SodiumVersion = "",
+    # Fabric API for that Sodium version, which a dev client does not bundle, e.g. 0.77.0+1.18.2.
+    [string]$FabricApiVersion = "",
     # Comma-separated substrings; only tests whose name contains one of them run.
     [string]$Filter = "",
     # Comma-separated test names that must pass; a skipped or missing one counts as a failure.
@@ -114,9 +120,17 @@ $loaderVersion = if ($needsNewLoom) { "0.20.1" } else { "0.19.5" }
 $ExpectedBackend = if ($isModernVersion) { $GraphicsBackend } else { "opengl" }
 $gradleArgs = "--no-daemon --console=plain runClient"
 if ($isModernVersion) { $gradleArgs += " -PgraphicsBackend=$GraphicsBackend" }
+if ($DxgiPresent -and (-not $needsNewLoom -or $GraphicsBackend -ne "vulkan")) {
+    throw "-DxgiPresent needs a 26.4+ client with -GraphicsBackend vulkan."
+}
 if ($LwjglVersion) {
     if ($isModernVersion) { throw "-LwjglVersion is only supported on clients before 26." }
     $gradleArgs += " -PlwjglVersion=$LwjglVersion"
+}
+if ($SodiumVersion) {
+    if ($isModernVersion) { throw "-SodiumVersion is only supported on clients before 26." }
+    $gradleArgs += " -PsodiumVersion=$SodiumVersion"
+    if ($FabricApiVersion) { $gradleArgs += " -PfabricApiVersion=$FabricApiVersion" }
 }
 if ($GlfwLibrary) {
     if ($isModernVersion) { throw "-GlfwLibrary is only supported on clients before 26." }
@@ -148,13 +162,13 @@ foreach ($required in @($toolscreenDll, $loggerDll, $layerJson, $injectorExe)) {
 if (-not $JavaHome) { $JavaHome = $env:TOOLSCREEN_GAME_TEST_JAVA_HOME }
 if (-not $JavaHome) { $JavaHome = $env:JAVA_HOME }
 if (-not $JavaHome -or -not (Test-Path (Join-Path $JavaHome "bin\java.exe"))) {
-    throw "No JDK found. Pass -JavaHome or set TOOLSCREEN_GAME_TEST_JAVA_HOME (Loom 1.18 needs Java 21+)."
+    throw "No JDK found. Pass -JavaHome or set TOOLSCREEN_GAME_TEST_JAVA_HOME (Loom 1.18 needs Java 25+)."
 }
 $javaRelease = Join-Path $JavaHome "release"
 if (Test-Path $javaRelease) {
     $versionLine = Select-String -Path $javaRelease -Pattern '^JAVA_VERSION="(\d+)' | Select-Object -First 1
-    if ($versionLine -and [int]$versionLine.Matches[0].Groups[1].Value -lt 21) {
-        throw "$JavaHome is Java $($versionLine.Matches[0].Groups[1].Value); Loom 1.18 needs Java 21+ (26.x clients need 25)."
+    if ($versionLine -and [int]$versionLine.Matches[0].Groups[1].Value -lt 25) {
+        throw "$JavaHome is Java $($versionLine.Matches[0].Groups[1].Value); Loom 1.18 and 26.x clients need Java 25+."
     }
 }
 
@@ -220,6 +234,16 @@ if (Test-Path $toolscreenPdb) { Copy-IfChanged $toolscreenPdb (Join-Path $StageD
 Remove-Item -Force -ErrorAction SilentlyContinue $ResultsPath
 # JVM fatal-error reports from earlier runs; a normal exit must not add one.
 Get-ChildItem -Path $RunDir -Filter "hs_err_pid*.log" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+
+# Set it on every run, because the client keeps its options.txt.
+if ($isModernVersion) {
+    $optionsPath = Join-Path $RunDir "options.txt"
+    $options = @(if (Test-Path $optionsPath) { Get-Content $optionsPath | Where-Object { $_ -notmatch '^preferDXGIPresent:' } })
+    if ($options.Count -gt 0 -or $DxgiPresent) {
+        $options += "preferDXGIPresent:$(if ($DxgiPresent) { 'true' } else { 'false' })"
+        [IO.File]::WriteAllLines($optionsPath, [string[]]$options)
+    }
+}
 
 # ---- Launch ------------------------------------------------------------------------------------------
 

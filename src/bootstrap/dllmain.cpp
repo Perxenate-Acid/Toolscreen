@@ -178,8 +178,6 @@ void ClearTempSensitivityOverride() {
     g_tempSensitivityOverride.active = false;
     g_tempSensitivityOverride.sensitivityX = 1.0f;
     g_tempSensitivityOverride.sensitivityY = 1.0f;
-    g_tempSensitivityOverride.exactX = true;
-    g_tempSensitivityOverride.exactY = true;
     g_tempSensitivityOverride.activeSensHotkeyIndex = -1;
 }
 
@@ -292,7 +290,6 @@ std::atomic<bool> g_isShuttingDown{ false };
 std::atomic<bool> g_allImagesLoaded{ false };
 std::atomic<bool> g_isTransitioningMode{ false };
 std::atomic<bool> g_skipViewportAnimation{ false };
-std::atomic<int> g_wmMouseMoveCount{ 0 };
 
 ModeTransitionAnimation g_modeTransition;
 std::mutex g_modeTransitionMutex;
@@ -1876,10 +1873,9 @@ static inline void ViewportHook_Impl(GLVIEWPORTPROC next, GLint x, GLint y, GLsi
     // Minecraft 26.2+ creates a short-lived WGL surface before rendering through
     // its real no-API Vulkan window. It is not a game viewport and must not seed
     // the live source dimensions later used to translate mouse coordinates.
-    const RenderBackend backend = GetRenderBackend();
-    if (backend == RenderBackend::Vulkan ||
-        (backend == RenderBackend::Unknown &&
-         (IsTrackedGlfwNoApiWindow() || IsTrackedSdlNoApiWindow()))) {
+    // Before Toolscreen's first frame, the tracked window can also be a hidden
+    // helper window, and its size would shrink the game into a corner.
+    if (GetRenderBackend() != RenderBackend::OpenGL) {
         return next(x, y, width, height);
     }
 
@@ -1977,20 +1973,9 @@ static inline void ViewportHook_Impl(GLVIEWPORTPROC next, GLint x, GLint y, GLsi
 
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFBO);
 
-    bool shouldBypassViewportHook = false;
-    if (IsMinecraft26_2FinalOrNewer(g_gameVersion)) {
-        // Minecraft 26.2 may retain a texture binding during final presentation,
-        // so the draw FBO is the authoritative destination for this renderer.
-        shouldBypassViewportHook = drawFBO != 0;
-    } else {
-        // Preserve the established routing rules for earlier renderers.
-        GLint currentTextureBinding = 0;
-        glGetIntegerv(GL_TEXTURE_BINDING_2D, &currentTextureBinding);
-        const GLuint currentTexture = static_cast<GLuint>(currentTextureBinding);
-        const bool isLegacyVersion = g_gameVersion < GameVersion(1, 17, 0);
-        shouldBypassViewportHook = isLegacyVersion ? (drawFBO != 0) : (currentTexture != 0 || drawFBO != 0);
-    }
-    if (shouldBypassViewportHook) {
+    GLint boundTexture = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &boundTexture);
+    if (!IsMinecraftPresentViewport(g_gameVersion, static_cast<unsigned int>(drawFBO), static_cast<unsigned int>(boundTexture))) {
         return next(x, y, width, height);
     }
 
@@ -2248,6 +2233,15 @@ static bool ShouldRetargetMinecraftBlitFramebuffer(GLint readFBO, GLint drawFBO)
     return drawFBO == 0 && readFBO != 0 && g_gameVersion >= GameVersion(1, 21, 2);
 }
 
+// Earlier versions draw the frame as a quad, which the viewport hook places. Newer Sodium (seen in 0.5.13 and 0.8.15)
+// replaces that draw with a full-size color copy, so no viewport call is made.
+static bool IsModdedMinecraftPresentBlit(GLint readFBO, GLint drawFBO, GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0,
+                                         GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask) {
+    return drawFBO == 0 && readFBO != 0 && IsResolutionChangeSupported(g_gameVersion) && g_gameVersion < GameVersion(1, 21, 2) &&
+           mask == GL_COLOR_BUFFER_BIT && srcX0 == 0 && srcY0 == 0 && srcX1 > 0 && srcY1 > 0 && dstX0 == 0 && dstY0 == 0 &&
+           dstX1 == srcX1 && dstY1 == srcY1;
+}
+
 static bool GetNamedFramebufferColorAttachmentSize(GLuint framebuffer, int& outWidth, int& outHeight);
 
 // Minecraft 26.2+ presents its main target with source rectangles clamped to the
@@ -2320,7 +2314,14 @@ static inline void BlitFramebufferHook_Impl(PFNGLBLITFRAMEBUFFERPROC_HOOK next,
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFBO);
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFBO);
 
-    if (ShouldRetargetMinecraftBlitFramebuffer(readFBO, drawFBO)) {
+    const bool moddedPresent =
+        IsModdedMinecraftPresentBlit(readFBO, drawFBO, srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask);
+    if (moddedPresent && !g_showGui.load(std::memory_order_acquire)) {
+        // The viewport hook does this for the versions' own draw; mouse positions are translated with it.
+        PublishLatestGameViewportSize(srcX1, srcY1);
+    }
+
+    if (moddedPresent || ShouldRetargetMinecraftBlitFramebuffer(readFBO, drawFBO)) {
         if ((mask & GL_COLOR_BUFFER_BIT) != 0) {
             TrackCurrentReadFramebufferColorAttachmentTexture();
         }
@@ -2331,6 +2332,8 @@ static inline void BlitFramebufferHook_Impl(PFNGLBLITFRAMEBUFFERPROC_HOOK next,
         int resolvedDstY1 = 0;
         if (ResolvePresentedGameBlitRect(resolvedDstX0, resolvedDstY0, resolvedDstX1, resolvedDstY1)) {
             ExpandMinecraftPresentSourceRect(static_cast<GLuint>(readFBO), srcX0, srcY0, srcX1, srcY1);
+            // Sodium asks for linear, which has no effect at its 1:1 size. The draw it replaces scales with nearest.
+            if (moddedPresent) { filter = GL_NEAREST; }
             next(srcX0, srcY0, srcX1, srcY1, resolvedDstX0, resolvedDstY0, resolvedDstX1, resolvedDstY1, mask, filter);
             return;
         }
@@ -2806,7 +2809,8 @@ void* hkglfwCreateWindow(int width, int height, const char* title, void* monitor
         bool noApi = false;
         {
             std::lock_guard<std::mutex> lock(g_glfwWindowStateMutex);
-            if (IsRenderedGameWindow(g_glfwWindowState.hwnd)) return window;
+            // Minecraft 26.3+ uses SDL, so there a GLFW window belongs to a mod.
+            if (IsRenderedGameWindow(g_subclassedHwnd.load(std::memory_order_acquire))) return window;
             noApi = g_glfwWindowState.pendingNoApi;
         }
         TrackGlfwWindow(window, hwnd, noApi, GetCurrentThreadId());
@@ -3028,6 +3032,25 @@ static void TrackSdlWindowFromHandle(void* window) {
     }
 }
 
+// Minecraft 26.3+ keeps a hidden OpenGL utility window open next to the real one, which stays hidden as well until the
+// game has started. When that takes longer than the startup wait, the utility window is the one that was adopted. The
+// first frame of a visible window shows which one the game draws in.
+static bool ReplaceHiddenSdlHelperWindow(HWND trackedHwnd, HWND swapHwnd) {
+    if (!swapHwnd || !IsWindowVisible(swapHwnd) || IsWindowVisible(trackedHwnd) || IsRenderedGameWindow(trackedHwnd)) return false;
+    const auto getCurrentWindow = sdlGlGetCurrentWindowProc.load(std::memory_order_acquire);
+    void* window = getCurrentWindow ? getCurrentWindow() : nullptr;
+    if (!window || ResolveSdlWindowHwnd(window) != swapHwnd) return false;
+    Log("[WINDOW] The game draws in another window than the hidden one found at startup; switching to it.");
+    // A mod's hidden GLFW window would otherwise stay the preferred one.
+    void* glfwWindow = nullptr;
+    HWND glfwHwnd = NULL;
+    uint64_t generation = 0;
+    bool noApi = false;
+    if (GetTrackedGlfwWindow(glfwWindow, glfwHwnd, generation, noApi)) ClearTrackedGlfwWindow(glfwWindow, glfwHwnd);
+    TrackSdlWindowFromHandle(window);
+    return true;
+}
+
 static void TrackCreatedSdlWindow(void* window) {
     {
         std::lock_guard<std::mutex> lock(g_sdlWindowStateMutex);
@@ -3189,25 +3212,28 @@ bool hkSdlSetWindowFullscreenMode(void* window, const void* mode);
 bool hkSdlSetWindowSize(void* window, int width, int height);
 
 // The mouse sensitivity multiplier in effect: a sensitivity hotkey's temporary override, else the current mode's
-// override, else the global setting. The exact flags say which rounding goes with each value.
-static void ResolveMouseSensitivity(float& sensitivityX, float& sensitivityY, bool& exactX, bool& exactY) {
+// override, else the global setting.
+static void ResolveMouseSensitivity(float& sensitivityX, float& sensitivityY) {
     sensitivityX = 1.0f;
     sensitivityY = 1.0f;
-    exactX = true;
-    exactY = true;
     {
         std::lock_guard<std::mutex> lock(g_tempSensitivityMutex);
         if (g_tempSensitivityOverride.active) {
             sensitivityX = g_tempSensitivityOverride.sensitivityX;
             sensitivityY = g_tempSensitivityOverride.sensitivityY;
-            exactX = g_tempSensitivityOverride.exactX;
-            exactY = g_tempSensitivityOverride.exactY;
             return;
         }
     }
 
+    const ViewportTransitionSnapshot& transitionSnap =
+        g_viewportTransitionSnapshots[g_viewportTransitionSnapshotIndex.load(std::memory_order_acquire)];
+
     std::string modeId;
-    if (!GetViewportTransitionTargetModeId(modeId)) { modeId = GetPublishedCurrentModeId(); }
+    if (transitionSnap.active) {
+        modeId = transitionSnap.toModeId;
+    } else {
+        modeId = GetPublishedCurrentModeId();
+    }
 
     auto inputCfgSnap = GetConfigSnapshot();
     const ModeConfig* mode = inputCfgSnap ? GetModeFromSnapshotOrFallback(*inputCfgSnap, modeId) : nullptr;
@@ -3215,19 +3241,13 @@ static void ResolveMouseSensitivity(float& sensitivityX, float& sensitivityY, bo
         if (mode->separateXYSensitivity) {
             sensitivityX = mode->modeSensitivityX;
             sensitivityY = mode->modeSensitivityY;
-            exactX = mode->modeSensitivityXExact;
-            exactY = mode->modeSensitivityYExact;
         } else {
             sensitivityX = mode->modeSensitivity;
             sensitivityY = mode->modeSensitivity;
-            exactX = mode->modeSensitivityExact;
-            exactY = mode->modeSensitivityExact;
         }
     } else if (inputCfgSnap) {
         sensitivityX = inputCfgSnap->mouseSensitivity;
         sensitivityY = inputCfgSnap->mouseSensitivity;
-        exactX = inputCfgSnap->mouseSensitivityExact;
-        exactY = inputCfgSnap->mouseSensitivityExact;
     }
 }
 
@@ -3276,9 +3296,7 @@ static void ApplySensitivityToSdlMotion(void* event) {
     if (!g_nativeCursorGrabbed.load(std::memory_order_acquire)) return;
     float sensitivityX = 1.0f;
     float sensitivityY = 1.0f;
-    bool exactX = true;
-    bool exactY = true;
-    ResolveMouseSensitivity(sensitivityX, sensitivityY, exactX, exactY);
+    ResolveMouseSensitivity(sensitivityX, sensitivityY);
     if (sensitivityX == 1.0f && sensitivityY == 1.0f) return;
     auto* motion = static_cast<SdlMouseMotionEventCompat*>(event);
     motion->xrel *= sensitivityX;
@@ -3742,35 +3760,11 @@ static HWND FindGameWindow() {
     return search.visible ? search.visible : search.hidden;
 }
 
-// Scales one axis of a raw mouse delta, carrying the fraction that does not fit into this event to the next one.
-// Without exact this is what older versions did, which the values they saved are tuned to: rounding leaves a remainder
-// against the movement, and the next event drops it.
-LONG ScaleRawMouseDelta(LONG delta, float sensitivity, float& remainder, bool exact) {
-    // Prevent stale remainder from one direction delaying opposite-direction output.
-    const bool positive = exact ? (delta * sensitivity > 0.0f) : (delta > 0);
-    if (delta != 0 && remainder != 0.0f && (positive != (remainder > 0.0f))) { remainder = 0.0f; }
-
-    remainder += delta * sensitivity;
-    // Truncating keeps the remainder in the direction of the movement, so it is not dropped above.
-    const float whole = exact ? std::trunc(remainder) : std::round(remainder);
-    // The float value of LONG_MAX is one more than a LONG can hold.
-    if (whole >= static_cast<float>(LONG_MAX) || whole <= static_cast<float>(LONG_MIN)) {
-        remainder = 0.0f;
-        return whole > 0.0f ? LONG_MAX : LONG_MIN;
-    }
-
-    const LONG output = static_cast<LONG>(whole);
-    remainder -= static_cast<float>(output);
-    return output;
-}
-
 static UINT GetRawInputDataHook_Impl(GETRAWINPUTDATAPROC next, HRAWINPUT hRawInput, UINT uiCommand, LPVOID pData, PUINT pcbSize,
                                     UINT cbSizeHeader) {
     if (!next) return static_cast<UINT>(-1);
 
     UINT result = next(hRawInput, uiCommand, pData, pcbSize, cbSizeHeader);
-
-    g_wmMouseMoveCount.store(0);
 
     if (result == static_cast<UINT>(-1) || pData == nullptr || uiCommand != RID_INPUT) { return result; }
 
@@ -3785,35 +3779,52 @@ static UINT GetRawInputDataHook_Impl(GETRAWINPUTDATAPROC next, HRAWINPUT hRawInp
     if (raw->header.dwType == RIM_TYPEMOUSE) {
         float sensitivityX = 1.0f;
         float sensitivityY = 1.0f;
-        bool exactX = true;
-        bool exactY = true;
-        ResolveMouseSensitivity(sensitivityX, sensitivityY, exactX, exactY);
+        ResolveMouseSensitivity(sensitivityX, sensitivityY);
 
         if (!(raw->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
             static float xAccum = 0.0f;
             static float yAccum = 0.0f;
             static float lastSensitivityX = 1.0f;
             static float lastSensitivityY = 1.0f;
-            static bool lastExactX = true;
-            static bool lastExactY = true;
             static bool hasLastSensitivity = false;
 
             const bool sensitivityChanged = !hasLastSensitivity || (std::fabs(sensitivityX - lastSensitivityX) > 0.000001f) ||
-                                          (std::fabs(sensitivityY - lastSensitivityY) > 0.000001f) || exactX != lastExactX ||
-                                          exactY != lastExactY;
+                                          (std::fabs(sensitivityY - lastSensitivityY) > 0.000001f);
             if (sensitivityChanged) {
                 xAccum = 0.0f;
                 yAccum = 0.0f;
                 lastSensitivityX = sensitivityX;
                 lastSensitivityY = sensitivityY;
-                lastExactX = exactX;
-                lastExactY = exactY;
                 hasLastSensitivity = true;
             }
 
+            const LONG rawX = raw->data.mouse.lLastX;
+            const LONG rawY = raw->data.mouse.lLastY;
+
+            // Prevent stale remainder from one direction delaying opposite-direction output.
+            if (rawX != 0 && xAccum != 0.0f && ((rawX > 0) != (xAccum > 0.0f))) { xAccum = 0.0f; }
+            if (rawY != 0 && yAccum != 0.0f && ((rawY > 0) != (yAccum > 0.0f))) { yAccum = 0.0f; }
+
             if (sensitivityX != 1.0f || sensitivityY != 1.0f) {
-                raw->data.mouse.lLastX = ScaleRawMouseDelta(raw->data.mouse.lLastX, sensitivityX, xAccum, exactX);
-                raw->data.mouse.lLastY = ScaleRawMouseDelta(raw->data.mouse.lLastY, sensitivityY, yAccum, exactY);
+                xAccum += rawX * sensitivityX;
+                yAccum += rawY * sensitivityY;
+
+                float roundedX = std::round(xAccum);
+                float roundedY = std::round(yAccum);
+
+                if (roundedX > static_cast<float>(LONG_MAX)) roundedX = static_cast<float>(LONG_MAX);
+                if (roundedX < static_cast<float>(LONG_MIN)) roundedX = static_cast<float>(LONG_MIN);
+                if (roundedY > static_cast<float>(LONG_MAX)) roundedY = static_cast<float>(LONG_MAX);
+                if (roundedY < static_cast<float>(LONG_MIN)) roundedY = static_cast<float>(LONG_MIN);
+
+                LONG outputX = static_cast<LONG>(roundedX);
+                LONG outputY = static_cast<LONG>(roundedY);
+
+                xAccum -= static_cast<float>(outputX);
+                yAccum -= static_cast<float>(outputY);
+
+                raw->data.mouse.lLastX = outputX;
+                raw->data.mouse.lLastY = outputY;
             } else {
                 // No scaling: avoid carrying stale fractional remainder across future overrides.
                 xAccum = 0.0f;
@@ -4369,6 +4380,9 @@ static BOOL SwapBuffersHook_Impl(WGLSWAPBUFFERS next, HDC hDc) {
             }
         }
         const HWND swapHwnd = WindowFromDC(hDc);
+        if (hasTrackedNativeWindow && swapHwnd != trackedHwnd && ReplaceHiddenSdlHelperWindow(trackedHwnd, swapHwnd)) {
+            GetTrackedSdlWindow(trackedWindow, trackedHwnd, trackedGeneration, trackedNoApi);
+        }
         const bool isTrackedWindow = trackedWindow && trackedHwnd && !trackedNoApi && swapHwnd == trackedHwnd;
         const bool isLegacyLwjglWindow = !trackedWindow && IsLegacyLwjglWindow(swapHwnd);
         if (!isTrackedWindow && !isLegacyLwjglWindow) return next(hDc);

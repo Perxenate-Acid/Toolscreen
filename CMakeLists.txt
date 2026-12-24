@@ -1070,6 +1070,11 @@ set(TOOLSCREEN_GUI_INTEGRATION_SUITE_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/gui_integration/ui_and_log_tests.inl
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/gui_integration/hook_tests.inl
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/gui_integration/vulkan_tests.inl
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/gui_integration/ux_rebinds_tests.inl
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/gui_integration/ux_modes_tests.inl
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/gui_integration/ux_mirrors_images_tests.inl
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/gui_integration/ux_windows_browsers_tests.inl
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/gui_integration/ux_shell_tests.inl
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/gui_integration/runner.inl
 )
 
@@ -1155,7 +1160,7 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     settings-minecraft-version-ids
     settings-new-item-name-skips-used-names
     settings-basic-active-mode-resize
-    settings-old-sensitivities-switch-one-by-one
+    settings-sensitivity-above-slider-limit
     settings-key-repeat-drag-keeps-other-auto
     settings-basic-ninjabrain-toggle-starts-client
     settings-spinner-hold
@@ -1195,6 +1200,8 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     config-load-bundled-font-paths-normalized
     config-load-ninjabrain-overlay-slider-range
     config-load-mirror-group-scale-flag
+    config-load-keeps-colors
+    config-save-keeps-ninjabrain-header-color
     config-load-missing-required-modes
     config-load-invalid-hotkey-mode-references
     config-load-relative-mode-dimensions
@@ -1262,7 +1269,7 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     key-rebind-runtime-held-output-released-on-mouse-output-up
     key-rebind-runtime-held-output-released-on-modifier-output-up
     key-rebind-runtime-held-output-released-on-gui-open
-    key-rebind-runtime-held-mouse-output-ignores-auto-repeat
+    key-rebind-runtime-held-mouse-output-repeats
     key-rebind-runtime-early-release-keeps-source-held
     key-rebind-runtime-pause-output
     key-rebind-runtime-hotkey-on-source-keeps-pairs
@@ -1280,11 +1287,41 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     key-rebind-runtime-old-pause-output
     key-rebind-runtime-scroll-output
     key-rebind-runtime-cursor-hidden-in-menu
-    hotkey-runtime-press-ignores-auto-repeat
-    hotkey-runtime-toggles-ignore-auto-repeat
+    hotkey-runtime-press-repeats
+    hotkey-runtime-rebind-matches-trigger
+    key-rebind-ux-list
+    key-rebind-ux-left-click-while-off
+    key-rebind-ux-mode-switch-undo
+    key-rebind-ux-swap
+    key-rebind-ux-inherited
+    key-rebind-ux-pick-original
+    key-rebind-ux-custom-keys
+    key-rebind-ux-layout-view-saved
+    key-rebind-ux-layout-view-old-config
+    settings-ux-modes-pixel-size
+    settings-ux-modes-duplicate
+    settings-ux-hotkeys-bind-and-delete
+    settings-ux-hotkeys-old-game-version
+    settings-ux-basic-use-global-sensitivity
+    settings-overlay-rename
+    settings-overlay-duplicate
+    settings-image-typed-path
+    settings-raw-output-disables-matching
+    vulkan-browser-overlay-editor
+    settings-window-browser-tabs
+    settings-ninjabrain-modes-and-reasons
+    settings-ux-search-finds-labels
+    settings-ux-window-placement
+    settings-ux-theme-custom
+    settings-ux-save-failed-warning
+    settings-ux-config-error-redaction
+    profile-ux-name-taken
+    hotkey-runtime-toggles-repeat
     hotkey-runtime-hold-follows-its-press
     hotkey-runtime-hold-ends-after-background-release
     hotkey-runtime-exclusion-detects-early-vulkan-key
+    hotkey-runtime-resent-vulkan-key-is-one-press
+    hotkey-runtime-late-vulkan-copy-is-dropped
     hotkey-runtime-settings-keep-pressed-keys
     hotkey-runtime-overlay-focus-releases-held-input
     hotkey-runtime-vulkan-gui-press-counts-once
@@ -1294,7 +1331,7 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     hotkey-runtime-game-state-needs-source
     hotkey-runtime-suppressed-modifier-matches
     hotkey-runtime-old-rebind-hides-modifier
-    hotkey-runtime-sensitivity-keeps-its-rounding
+    hotkey-runtime-gui-hotkey-ignores-rebinds
     hotkey-runtime-sensitivity-removed-hotkey
     key-rebind-runtime-cursor-state-priority-and-fallback
     key-rebind-gui-keyboard-layout-full-bind-and-trigger
@@ -1408,6 +1445,10 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     rebind-indicator-follows-profile-switch
     config-error-gui
     profiler-unspecified-breakdown
+    hook-present-viewport-ignores-bound-texture
+    profiler-summary
+    profiler-external-timing
+    profiler-frame-averages
     profiler-exited-thread-lifetime
     image-load-outdated-decode-dropped
     ninjabrain-extreme-prediction-payload
@@ -1477,10 +1518,9 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     hook-game-texture-matches-render-size
     hook-present-blit-without-direct-state-access
     hook-blank-cursor
-    hook-raw-mouse-scaling
-    hook-raw-mouse-scaling-keeps-old-rounding
     hook-layer-child-process-stays-inert
     hook-game-window-tracking
+    hook-viewport-before-first-frame
     hook-chained-window-procedure
     hook-confined-cursor-area
     hook-sdl-display-change-resends-mode-size

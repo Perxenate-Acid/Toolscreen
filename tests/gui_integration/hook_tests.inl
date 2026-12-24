@@ -178,9 +178,11 @@ void RunHookGameTextureMatchesRenderSizeTest(TestRunMode runMode = TestRunMode::
 }
 
 std::array<GLint, 8> g_capturedBlit{};
+GLenum g_capturedBlitFilter = 0;
 
 void APIENTRY CaptureBlit(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield,
-                          GLenum) {
+                          GLenum filter) {
+    g_capturedBlitFilter = filter;
     g_capturedBlit = { srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1 };
 }
 
@@ -207,9 +209,12 @@ void RunHookPresentBlitWithoutDirectStateAccessTest(TestRunMode runMode = TestRu
     const GameVersion previousVersion = g_gameVersion;
     const auto previousBlit = oglBlitFramebuffer;
     oglBlitFramebuffer = &CaptureBlit;
+    // The game's size is only reported while the settings window is closed.
+    const bool previousShowGui = g_showGui.exchange(false);
     ScopeExit cleanup([&] {
         g_gameVersion = previousVersion;
         oglBlitFramebuffer = previousBlit;
+        g_showGui.store(previousShowGui);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
         glDeleteFramebuffers(1, &framebuffer);
         glDeleteTextures(1, &texture);
@@ -223,7 +228,20 @@ void RunHookPresentBlitWithoutDirectStateAccessTest(TestRunMode runMode = TestRu
     };
     const std::array<GLint, 8> unchanged = { 0, 0, 320, 200, 0, 0, 320, 200 };
     const std::array<GLint, 8> placed = { 0, 0, 320, 200, 0, client.bottom - 400, 640, client.bottom };
-    Expect(present(GameVersion(1, 21, 1)) == unchanged, "Minecraft before 1.21.2 does not present with a blit.");
+    // Newer Sodium blits the frame on versions that would draw it.
+    for (const GameVersion& version : { GameVersion(1, 20, 1), GameVersion(1, 21, 1) }) {
+        InvalidateLatestGameViewportSize();
+        Expect(present(version) == placed, "A frame presented by a mod's blit should be placed where the mode is shown.");
+        int width = 0, height = 0;
+        Expect(GetLatestGameViewportSize(width, height) && width == 320 && height == 200, "The blit should report the game's size.");
+        hkglBlitFramebuffer(0, 0, 320, 200, 0, 0, 320, 200, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        Expect(g_capturedBlit == placed && g_capturedBlitFilter == GL_NEAREST, "A stretched mode should stay sharp.");
+        g_capturedBlit = {};
+        hkglBlitFramebuffer(0, 0, 320, 200, 0, 0, 320, 200, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+        Expect(g_capturedBlit == unchanged, "A depth copy is not the game's frame.");
+        hkglBlitFramebuffer(0, 0, 320, 200, 10, 0, 330, 200, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        Expect(g_capturedBlit == std::array<GLint, 8>{ 0, 0, 320, 200, 10, 0, 330, 200 }, "A copy to elsewhere is not the game's frame.");
+    }
     for (const GameVersion& version : { GameVersion(1, 21, 4), GameVersion(1, 21, 5), GameVersion(1, 21, 11), GameVersion(26, 1, 0) }) {
         Expect(present(version) == placed, "The presented frame should be placed where the mode is shown.");
     }
@@ -273,68 +291,6 @@ void RunHookBlankCursorTest(TestRunMode runMode = TestRunMode::Automated) {
     Expect(!IsBlankCursor(inverting), "A cursor that inverts the screen is not blank.");
     DestroyCursor(inverting);
     Expect(!IsBlankCursor(LoadCursorW(nullptr, IDC_ARROW)), "The arrow is not blank.");
-}
-
-void RunHookRawMouseScalingTest(TestRunMode runMode = TestRunMode::Automated) {
-    (void)runMode;
-    for (const float sensitivity : { 0.1f, 0.25f, 0.3f, 0.5f, 0.6f, 1.6f, 2.0f, -0.3f, -0.5f, -1.6f }) {
-        for (const LONG delta : { 1L, 5L, -1L, -5L }) {
-            float remainder = 0.0f;
-            double moved = 0.0;
-            for (int i = 0; i < 1000; ++i) moved += ScaleRawMouseDelta(delta, sensitivity, remainder, true);
-            Expect(std::fabs(moved - 1000.0 * delta * sensitivity) <= 1.01,
-                   "Steady movement of " + std::to_string(delta) + " at sensitivity " + std::to_string(sensitivity) + " moved " +
-                       std::to_string(moved) + ".");
-        }
-    }
-
-    float remainder = 0.0f;
-    Expect(ScaleRawMouseDelta(1, 0.6f, remainder, true) == 0, "A partial count should wait for more movement.");
-    Expect(ScaleRawMouseDelta(-2, 0.6f, remainder, true) == -1, "A leftover must not delay movement in the opposite direction.");
-
-    for (const bool exact : { true, false }) {
-        for (const float sensitivity : { 10.0f, -10.0f }) {
-            remainder = 0.0f;
-            const LONG result = ScaleRawMouseDelta(LONG_MAX, sensitivity, remainder, exact);
-            Expect(result == (sensitivity > 0.0f ? LONG_MAX : LONG_MIN) && remainder == 0.0f,
-                   "A result that does not fit should stop at the limit and leave nothing for the next event.");
-        }
-    }
-}
-
-// What GetRawInputDataHook_Impl did to one axis before the exact scaling, copied from the last version without it.
-static LONG ScaleRawMouseDeltaLikeOldVersions(LONG raw, float sensitivity, float& accum) {
-    if (raw != 0 && accum != 0.0f && ((raw > 0) != (accum > 0.0f))) { accum = 0.0f; }
-    accum += raw * sensitivity;
-    float rounded = std::round(accum);
-    if (rounded > static_cast<float>(LONG_MAX)) rounded = static_cast<float>(LONG_MAX);
-    if (rounded < static_cast<float>(LONG_MIN)) rounded = static_cast<float>(LONG_MIN);
-    const LONG output = static_cast<LONG>(rounded);
-    accum -= static_cast<float>(output);
-    return output;
-}
-
-void RunHookRawMouseScalingKeepsOldRoundingTest(TestRunMode runMode = TestRunMode::Automated) {
-    (void)runMode;
-    // Slow and fast movement, standstill and direction changes.
-    const std::vector<LONG> pattern = { 1, 1, 1, 1, 2, 3, 1, 0, 1, -1, -1, -2, 1, -1, 5, 17, -40, -3, 0, 0, -1, 2, 2, 2, 150, -150, 1, 1 };
-    bool differs = false;
-    for (const float sensitivity : { 0.001f, 0.1f, 0.3f, 0.5f, 0.6f, 0.999f, 1.0f, 1.5f, 1.6f, 2.0f, 10.0f, -0.3f, -0.5f, -0.6f, -1.0f, -1.5f }) {
-        float remainder = 0.0f;
-        float oldRemainder = 0.0f;
-        float exactRemainder = 0.0f;
-        for (int round = 0; round < 50; ++round) {
-            for (const LONG delta : pattern) {
-                const LONG expected = ScaleRawMouseDeltaLikeOldVersions(delta, sensitivity, oldRemainder);
-                const LONG actual = ScaleRawMouseDelta(delta, sensitivity, remainder, false);
-                Expect(actual == expected && remainder == oldRemainder,
-                       "Sensitivity " + std::to_string(sensitivity) + " saved by an older version moved " + std::to_string(actual) +
-                           " instead of " + std::to_string(expected) + " for " + std::to_string(delta) + ".");
-                differs |= ScaleRawMouseDelta(delta, sensitivity, exactRemainder, true) != expected;
-            }
-        }
-    }
-    Expect(differs, "The exact scaling should not round like older versions.");
 }
 
 void RunHookLayerChildProcessStaysInertTest(TestRunMode runMode = TestRunMode::Automated) {
@@ -398,6 +354,64 @@ void RunHookGameWindowTrackingTest(TestRunMode runMode = TestRunMode::Automated)
     destroy(replacement);
     const HWND recreated = create();
     Expect(g_minecraftHwnd.load() == recreated, "A window recreated after the old one was closed should be tracked.");
+}
+
+static RECT s_viewportTestResult{};
+
+// Minecraft's hidden helper window can be the tracked one until the first frame, so its size must not reach the game.
+void RunHookViewportBeforeFirstFrameTest(TestRunMode runMode = TestRunMode::Automated) {
+#ifdef _M_X64
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    ResetGlobalTestState(PrepareCaseDirectory("hook_viewport_before_first_frame"));
+    RECT client{};
+    GetClientRect(window.hwnd(), &client);
+    UpdateCachedWindowMetricsFromSize(client.right, client.bottom);
+
+    // The hook only handles calls from generated code such as Java's, so call it from there.
+    // sub rsp,28h / mov rax,hkglViewport / call rax / add rsp,28h / ret
+    unsigned char code[] = { 0x48, 0x83, 0xEC, 0x28, 0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x28, 0xC3 };
+    void* const hook = reinterpret_cast<void*>(&hkglViewport);
+    std::memcpy(code + 6, &hook, sizeof(hook));
+    void* const memory = VirtualAlloc(nullptr, sizeof(code), MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    Expect(memory != nullptr, "Failed to allocate the calling code.");
+    std::memcpy(memory, code, sizeof(code));
+    const auto previousViewport = oglViewport;
+    ScopeExit cleanup([&] {
+        SetRenderBackendForTests(RenderBackend::Unknown);
+        oglViewport = previousViewport;
+        VirtualFree(memory, 0, MEM_RELEASE);
+    });
+    oglViewport = [](GLint x, GLint y, GLsizei width, GLsizei height) { s_viewportTestResult = { x, y, width, height }; };
+
+    ModeConfig mode;
+    mode.id = "Fullscreen";
+    mode.width = mode.manualWidth = client.right * 2;
+    mode.height = mode.manualHeight = client.bottom * 2;
+    mode.stretch.enabled = true;
+    g_config = Config();
+    g_config.defaultMode = mode.id;
+    g_config.modes.push_back(mode);
+    PublishConfigSnapshot();
+    {
+        std::lock_guard<std::mutex> lock(g_modeIdMutex);
+        g_currentModeId = mode.id;
+        const int nextIndex = 1 - g_currentModeIdIndex.load(std::memory_order_relaxed);
+        g_modeIdBuffers[nextIndex] = mode.id;
+        g_currentModeIdIndex.store(nextIndex, std::memory_order_release);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    const auto resultingWidth = [&](RenderBackend backend) {
+        SetRenderBackendForTests(backend);
+        reinterpret_cast<decltype(&hkglViewport)>(memory)(0, 0, mode.width, mode.height);
+        return static_cast<int>(s_viewportTestResult.right);
+    };
+    Expect(resultingWidth(RenderBackend::Unknown) == mode.width, "Before the first frame the game's viewport must stay as it is.");
+    Expect(resultingWidth(RenderBackend::OpenGL) == client.right, "After the first frame the viewport should follow the mode.");
+#else
+    (void)runMode; // the calling code above is x64 only
+#endif
 }
 
 static WNDPROC s_chainedTestNextProc = nullptr;

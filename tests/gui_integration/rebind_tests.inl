@@ -1658,10 +1658,10 @@ void RunKeyRebindRuntimeHeldMouseOutputReleasedOnceOnUpTest(TestRunMode runMode 
            "Expected exactly one right-button release for the keyup.");
 }
 
-void RunKeyRebindRuntimeHeldMouseOutputIgnoresAutoRepeatTest(TestRunMode runMode = TestRunMode::Automated) {
+void RunKeyRebindRuntimeHeldMouseOutputRepeatsTest(TestRunMode runMode = TestRunMode::Automated) {
     DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
 
-    PrepareRebindRuntimeCase("key_rebind_runtime_held_mouse_output_ignores_auto_repeat",
+    PrepareRebindRuntimeCase("key_rebind_runtime_held_mouse_output_repeats",
                              { MakeEnabledRebind('A', VK_RBUTTON) });
     ScopedRebindMessageCapture capture(window.hwnd());
 
@@ -1673,17 +1673,26 @@ void RunKeyRebindRuntimeHeldMouseOutputIgnoresAutoRepeatTest(TestRunMode runMode
     ScopedCursorVisibilityOverride cursorVisible(true);
 
     constexpr LPARAM kPreviousStateDown = 1LL << 30;
+    const auto repeat = [&] {
+        Expect(HandleKeyRebinding(window.hwnd(), WM_KEYDOWN, 'A', BuildTestKeyboardMessageLParam('A', true) | kPreviousStateDown).consumed,
+               "Expected a repeat of the rebound key to stay hidden from the game.");
+    };
     HandleKeyRebinding(window.hwnd(), WM_KEYDOWN, 'A', BuildTestKeyboardMessageLParam('A', true));
-    for (int i = 0; i < 3; ++i) {
-        const InputHandlerResult repeatResult = HandleKeyRebinding(
-            window.hwnd(), WM_KEYDOWN, 'A', BuildTestKeyboardMessageLParam('A', true) | kPreviousStateDown);
-        Expect(repeatResult.consumed, "Expected a repeat of the rebound key to stay hidden from the game.");
-    }
+    for (int i = 0; i < 3; ++i) { repeat(); }
     HandleKeyRebinding(window.hwnd(), WM_KEYUP, 'A', BuildTestKeyboardMessageLParam('A', false));
 
-    Expect(CountCapturedMessages(capture, WM_RBUTTONDOWN) == 1, "Expected one right-button press for the whole hold.");
+    Expect(CountCapturedMessages(capture, WM_RBUTTONDOWN) == 4, "Expected a right-button press for the keydown and for each repeat.");
     Expect(CountCapturedMessages(capture, WM_RBUTTONUP) == 1, "Expected one right-button release for the whole hold.");
-    Expect(capture.messages.size() == 2, "Expected no other messages while the rebound key repeats.");
+    Expect(capture.messages.size() == 5, "Expected no other messages while the rebound key repeats.");
+
+    // Opening the settings releases the button. A later repeat presses it again, so the key-up has to release it again.
+    capture.Clear();
+    HandleKeyRebinding(window.hwnd(), WM_KEYDOWN, 'A', BuildTestKeyboardMessageLParam('A', true));
+    ReleaseRebindOutputs(window.hwnd());
+    repeat();
+    HandleKeyRebinding(window.hwnd(), WM_KEYUP, 'A', BuildTestKeyboardMessageLParam('A', false));
+    Expect(CountCapturedMessages(capture, WM_RBUTTONDOWN) == 2 && CountCapturedMessages(capture, WM_RBUTTONUP) == 2,
+           "Expected the button that a repeat pressed again to be released with the key.");
 }
 
 void RunKeyRebindRuntimeHeldMouseOutputReleasedOnNoMatchUpTest(TestRunMode runMode = TestRunMode::Automated) {
@@ -2818,11 +2827,13 @@ void RunKeyRebindGuiKeyboardLayoutCursorStateOwnOutputTest(TestRunMode runMode =
             RenderKeyboardInputsFrame(window);
             SubmitKeyboardBindingEvent(kBuiltInLayoutSourceVk);
             RenderKeyboardInputsFrame(window);
+            Expect(g_config.keyRebinds.layoutExtraKeys.empty(),
+                "Expected Add Custom Bind not to add a second button for a key that the keyboard already shows.");
 
-            Expect(g_config.keyRebinds.layoutExtraKeys.size() == 1,
-                "Expected adding a built-in key through Add Custom Bind to store one explicit custom layout key.");
-            Expect(g_config.keyRebinds.layoutExtraKeys.front() == kBuiltInLayoutSourceVk,
-                "Expected Add Custom Bind to store F1 as an explicit custom layout key.");
+            // Older versions saved such keys.
+            g_config.keyRebinds.layoutExtraKeys = { kBuiltInLayoutSourceVk };
+            RenderKeyboardInputsFrame(window);
+            RenderKeyboardInputsFrame(window);
 
             const std::string customKeyRectId =
              std::string("inputs.keyboard_layout.custom_key.") + std::to_string(static_cast<unsigned>(kBuiltInLayoutSourceVk));
@@ -3316,6 +3327,7 @@ void RunKeyRebindGuiKeyboardLayoutCancelKeepsRebindTest(TestRunMode runMode = Te
     };
     typeCharacter("U+zz");
     expectUnchanged("Applying text that is not a character");
+    ClickKeyboardLayoutRect(window, popup + "unicode_cancel"); // The window stays open and shows why.
     typeCharacter("\\u00E9");
     Expect(rebinds.size() == 1 && rebinds.front().customOutputUnicode == 0xE9, "Expected \\u00E9 to be read as a character code.");
     Expect(!rebinds.front().baseOutputDisabled, "Expected a new character to turn typing back on.");
@@ -3637,9 +3649,9 @@ static void PublishTestHotkeys(const std::vector<HotkeyConfig>& hotkeys, const s
     Expect(GetPublishedCurrentModeId() == currentMode, "Expected the test to start in mode " + currentMode + ".");
 }
 
-void RunHotkeyRuntimePressIgnoresAutoRepeatTest(TestRunMode runMode = TestRunMode::Automated) {
+void RunHotkeyRuntimePressRepeatsTest(TestRunMode runMode = TestRunMode::Automated) {
     DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
-    PrepareRebindRuntimeCase("hotkey_runtime_press_ignores_auto_repeat", {});
+    PrepareRebindRuntimeCase("hotkey_runtime_press_repeats", {});
     HotkeyConfig blocked = MakeTestModeHotkey({ 'B' }, "Wide");
     blocked.blockKeyFromGame = true;
     SensitivityHotkeyConfig sensitivity;
@@ -3647,48 +3659,75 @@ void RunHotkeyRuntimePressIgnoresAutoRepeatTest(TestRunMode runMode = TestRunMod
     sensitivity.toggle = true;
     sensitivity.debounce = 0;
     g_config.sensitivityHotkeys = { sensitivity };
-    PublishTestHotkeys({ MakeTestModeHotkey({ 'X' }, "Thin"), blocked });
+    HotkeyConfig chord = MakeTestModeHotkey({ VK_LCONTROL, 'K' }, "Wide");
+    chord.blockKeyFromGame = true;
+    HotkeyConfig debounced = MakeTestModeHotkey({ 'D' }, "Thin");
+    debounced.debounce = 60000;
+    PublishTestHotkeys({ MakeTestModeHotkey({ 'X' }, "Thin"), blocked, chord, debounced });
     InputPlayer input(window.hwnd());
 
     input.Down('X');
-    for (int i = 0; i < 3; ++i) { input.Repeat('X'); }
+    Expect(GetPublishedCurrentModeId() == "Thin", "Expected the press to switch the mode.");
+    input.Repeat('X');
+    Expect(GetPublishedCurrentModeId() == "Fullscreen", "Expected a repeat to switch the mode back.");
+    input.Repeat('X');
     input.Up('X');
-    Expect(GetPublishedCurrentModeId() == "Thin", "Expected a held mode hotkey to switch once.");
-    Expect(input.Take(WM_KEYDOWN, 'X') == 4 && input.Take(WM_KEYUP, 'X') == 1,
+    Expect(GetPublishedCurrentModeId() == "Thin", "Expected each repeat to switch the mode again.");
+    Expect(input.Take(WM_KEYDOWN, 'X') == 3 && input.Take(WM_KEYUP, 'X') == 1,
            "Expected the game to get the press, the repeats and the release of a hotkey that does not block its key.");
 
     input.Down('B');
+    Expect(GetPublishedCurrentModeId() == "Wide", "Expected the blocked hotkey to switch the mode.");
     input.Repeat('B');
     input.Up('B');
-    Expect(GetPublishedCurrentModeId() == "Wide", "Expected the blocked hotkey to switch once.");
+    Expect(GetPublishedCurrentModeId() == "Fullscreen", "Expected a repeat of a blocked hotkey to switch the mode back.");
     Expect(input.Take(WM_KEYDOWN, 'B') == 0 && input.Take(WM_KEYUP, 'B') == 0, "Expected the game to see nothing of a blocked key.");
 
-    input.Down('S');
-    input.Repeat('S');
-    {
+    input.Down('D');
+    input.Repeat('D');
+    input.Up('D');
+    Expect(GetPublishedCurrentModeId() == "Thin", "Expected the debounce to hold back repeats.");
+
+    // The game got the press of K, so it needs the release too, although a repeat triggered a hotkey that blocks K.
+    input.Down('K');
+    input.Down(VK_LCONTROL);
+    input.Repeat('K');
+    Expect(GetPublishedCurrentModeId() == "Wide", "Expected a repeat to complete the chord.");
+    input.Up('K');
+    input.Up(VK_LCONTROL);
+    Expect(input.Take(WM_KEYDOWN, 'K') == 1 && input.Take(WM_KEYUP, 'K') == 1, "Expected K not to stay held in the game.");
+
+    const auto isSensitivityActive = [] {
         std::lock_guard<std::mutex> lock(g_tempSensitivityMutex);
-        Expect(g_tempSensitivityOverride.active, "Expected a held sensitivity toggle to stay on.");
-    }
+        return g_tempSensitivityOverride.active;
+    };
+    input.Down('S');
+    Expect(isSensitivityActive(), "Expected the sensitivity toggle to turn on.");
+    input.Repeat('S');
+    Expect(!isSensitivityActive(), "Expected a repeat to turn the sensitivity toggle off again.");
     input.Up('S');
     ClearTempSensitivityOverride();
 }
 
-void RunHotkeyRuntimeTogglesIgnoreAutoRepeatTest(TestRunMode runMode = TestRunMode::Automated) {
+void RunHotkeyRuntimeTogglesRepeatTest(TestRunMode runMode = TestRunMode::Automated) {
     DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
-    PrepareRebindRuntimeCase("hotkey_runtime_toggles_ignore_auto_repeat", {});
+    PrepareRebindRuntimeCase("hotkey_runtime_toggles_repeat", {});
     g_config.keyRebinds.toggleHotkey = { VK_F7 };
+    g_config.guiHotkey = { VK_F8 };
     PublishTestHotkeys({});
     InputPlayer input(window.hwnd());
 
-    // Longer than the toggles' own debounce, which used to be the only thing holding repeats back.
+    // Longer than the toggles' own debounce, which is the only thing holding repeats back.
     constexpr DWORD kPastDebounceMs = 260;
     Sleep(kPastDebounceMs);
     input.Down(VK_F7);
     Expect(!g_config.keyRebinds.enabled, "Expected the toggle hotkey to turn the rebinds off.");
+    input.Repeat(VK_F7);
+    Expect(!g_config.keyRebinds.enabled, "Expected the debounce to hold back an early repeat.");
     Sleep(kPastDebounceMs);
     input.Repeat(VK_F7);
     input.Up(VK_F7);
-    Expect(!g_config.keyRebinds.enabled, "Expected holding the toggle hotkey to toggle once.");
+    Expect(g_config.keyRebinds.enabled, "Expected a repeat after the debounce to toggle again.");
     Expect(input.Take(WM_KEYDOWN, VK_F7) == 0, "Expected the repeats of a toggle hotkey to stay hidden like its press.");
 
     const bool previousGlInitialized = g_glInitialized.load(std::memory_order_acquire);
@@ -3696,6 +3735,13 @@ void RunHotkeyRuntimeTogglesIgnoreAutoRepeatTest(TestRunMode runMode = TestRunMo
     g_lastGuiToggleTimeMs.store(0, std::memory_order_relaxed);
     ResetTransientBindingUiState();
     g_showGui.store(true, std::memory_order_release);
+    input.Down(VK_F8);
+    const bool hotkeyClosed = !g_showGui.load(std::memory_order_acquire);
+    Sleep(kPastDebounceMs);
+    input.Repeat(VK_F8);
+    const bool repeatOpened = g_showGui.load(std::memory_order_acquire);
+    input.Up(VK_F8);
+    Sleep(kPastDebounceMs);
     input.Down(VK_ESCAPE);
     const bool closed = !g_showGui.load(std::memory_order_acquire);
     Sleep(kPastDebounceMs);
@@ -3703,8 +3749,49 @@ void RunHotkeyRuntimeTogglesIgnoreAutoRepeatTest(TestRunMode runMode = TestRunMo
     input.Up(VK_ESCAPE);
     g_showGui.store(false, std::memory_order_release);
     g_glInitialized.store(previousGlInitialized, std::memory_order_release);
+    Expect(hotkeyClosed && repeatOpened, "Expected holding the settings hotkey to close the settings and open them again.");
     Expect(closed, "Expected Escape to close the settings.");
     Expect(input.Take(WM_KEYDOWN, VK_ESCAPE) == 0, "Expected no Escape press to reach the game while the closing Escape is held.");
+}
+
+void RunHotkeyRuntimeRebindMatchesTriggerTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    KeyRebind split = MakeEnabledRebind('G', 'F');
+    split.useCustomOutput = true;
+    split.customOutputVK = 'X';
+    split.shiftLayerEnabled = true;
+    split.shiftLayerOutputVK = 'Z';
+    KeyRebind typesOnly = MakeEnabledRebind('H', 'F');
+    typesOnly.triggerOutputDisabled = true;
+    typesOnly.useCustomOutput = true;
+    typesOnly.customOutputVK = 'X';
+    KeyRebind typesFunctionKey = MakeEnabledRebind('J', 'F');
+    typesFunctionKey.useCustomOutput = true;
+    typesFunctionKey.customOutputVK = VK_F9;
+    PrepareRebindRuntimeCase("hotkey_runtime_rebind_matches_trigger", { split, typesOnly, typesFunctionKey });
+    Expect(!Config().keyRebinds.resolveRebindTargetsForHotkeys, "Expected hotkeys to ignore rebind targets by default.");
+
+    InputPlayer input(window.hwnd());
+    // Whether pressing the source key activates a hotkey set to hotkeyKey.
+    const auto activates = [&](DWORD source, DWORD hotkeyKey, bool shift = false) {
+        PublishTestHotkeys({ MakeTestModeHotkey({ hotkeyKey }, "Thin") });
+        if (shift) input.Down(VK_LSHIFT);
+        input.Down(source);
+        input.Up(source);
+        if (shift) input.Up(VK_LSHIFT);
+        return GetPublishedCurrentModeId() == "Thin";
+    };
+
+    g_config.keyRebinds.resolveRebindTargetsForHotkeys = true;
+    Expect(!activates('G', 'X'), "Expected the key a rebind types not to activate a hotkey.");
+    Expect(!activates('G', 'Z', true), "Expected the key a rebind types with Shift not to activate a hotkey.");
+    Expect(activates('G', 'F'), "Expected the key a rebind triggers to activate a hotkey.");
+    Expect(activates('X', 'X'), "Expected the hotkey's own key to still activate it.");
+    Expect(!activates('H', 'X') && !activates('H', 'F'), "Expected a rebind that triggers nothing not to activate a hotkey.");
+    Expect(activates('J', VK_F9) && !activates('J', 'F'), "Expected a typed function key to count, because the game gets it pressed.");
+
+    g_config.keyRebinds.resolveRebindTargetsForHotkeys = false;
+    Expect(!activates('G', 'F') && activates('G', 'G'), "Expected only the pressed key to count with the option off.");
 }
 
 void RunHotkeyRuntimeHoldFollowsItsPressTest(TestRunMode runMode = TestRunMode::Automated) {
@@ -3860,33 +3947,6 @@ void RunHotkeyRuntimeReleaseCanceledByAnyKeyTest(TestRunMode runMode = TestRunMo
     }
 }
 
-void RunHotkeyRuntimeSensitivityKeepsItsRoundingTest(TestRunMode runMode = TestRunMode::Automated) {
-    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
-    PrepareRebindRuntimeCase("hotkey_runtime_sensitivity_keeps_its_rounding", {});
-    SensitivityHotkeyConfig both;
-    both.keys = { 'S' };
-    both.debounce = 0;
-    both.sensitivity = 0.5f;
-    both.sensitivityExact = false;
-    SensitivityHotkeyConfig separate = both;
-    separate.keys = { 'D' };
-    separate.separateXY = true;
-    separate.sensitivityYExact = false;
-    g_config.sensitivityHotkeys = { both, separate };
-    PublishTestHotkeys({});
-    InputPlayer input(window.hwnd());
-
-    input.Down('S');
-    input.Up('S');
-    const TempSensitivityOverride afterBoth = g_tempSensitivityOverride;
-    input.Down('D');
-    input.Up('D');
-    const TempSensitivityOverride afterSeparate = g_tempSensitivityOverride;
-    ClearTempSensitivityOverride();
-    Expect(afterBoth.active && !afterBoth.exactX && !afterBoth.exactY, "Expected an old sensitivity to keep its rounding on both axes.");
-    Expect(afterSeparate.active && afterSeparate.exactX && !afterSeparate.exactY, "Expected each axis to use the rounding of its own value.");
-}
-
 void RunHotkeyRuntimeSensitivityRemovedHotkeyTest(TestRunMode runMode = TestRunMode::Automated) {
     (void)runMode;
     auto removeWithActive = [](int activeIndex, int removedIndex) {
@@ -3932,6 +3992,117 @@ void RunHotkeyRuntimeOldRebindHidesModifierTest(TestRunMode runMode = TestRunMod
     input.Down('W'); // The first key after a config change forgets hidden keys in this window, which is not in front.
     input.Up('W');
     Expect(modeAfter('X') == "Thin", "Expected Ctrl to count for hotkeys once the rebind was edited.");
+}
+
+void RunHotkeyRuntimeGuiHotkeyIgnoresRebindsTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    KeyRebind oldCtrlToShift = MakeEnabledRebind(VK_LCONTROL, VK_RSHIFT);
+    oldCtrlToShift.sourceCountsForHotkeys = false;
+    PrepareRebindRuntimeCase("hotkey_runtime_gui_hotkey_ignores_rebinds", {});
+    g_config.guiHotkey = { VK_LCONTROL, 'I' };
+    ScopedCursorVisibilityOverride cursorFree(true);
+    const bool previousGlInitialized = g_glInitialized.exchange(true, std::memory_order_acq_rel);
+    const bool previousShowGui = g_showGui.exchange(false, std::memory_order_acq_rel);
+
+    const auto opensAfter = [&](const std::vector<KeyRebind>& rebinds, const std::function<void(InputPlayer&)>& play) {
+        g_config.keyRebinds.enabled = true;
+        g_config.keyRebinds.resolveRebindTargetsForHotkeys = true;
+        g_config.keyRebinds.rebinds = rebinds;
+        PublishTestHotkeys({});
+        bool opened = false;
+        {
+            InputPlayer input(window.hwnd());
+            input.Down('W'); // The first key after a config change forgets hidden keys in this window, which is not in front.
+            input.Up('W');
+            ResetLowLevelExactModifierStateForTest();
+            g_lastGuiToggleTimeMs.store(0, std::memory_order_relaxed);
+            play(input);
+            opened = g_showGui.exchange(false, std::memory_order_acq_rel);
+            for (const DWORD key : { DWORD{ 'I' }, DWORD{ 'J' }, DWORD{ 'A' }, DWORD{ VK_RSHIFT }, DWORD{ VK_LCONTROL } }) { input.Up(key); }
+            ReleaseActiveLowLevelRebindKeys(window.hwnd());
+        }
+        ClearLowLevelSuppressedKeysForTest();
+        ResetLowLevelExactModifierStateForTest();
+        return opened;
+    };
+    const auto pressHiddenCtrlI = [](InputPlayer& input) {
+        input.DownSuppressed(VK_LCONTROL);
+        input.Down('I');
+    };
+    const auto pressCtrlAnd = [](DWORD key) {
+        return [key](InputPlayer& input) {
+            input.Down(VK_LCONTROL);
+            input.Down(key);
+        };
+    };
+    // A presses Left Ctrl through its rebind, and Windows then reports Left Ctrl as held.
+    const auto pressAThenI = [](bool ctrlHeldToo) {
+        return [ctrlHeldToo](InputPlayer& input) {
+            input.Down('A');
+            input.Down(VK_LCONTROL);
+            SetLowLevelExactModifierDownForTest(VK_LCONTROL, ctrlHeldToo);
+            input.Down('I');
+        };
+    };
+
+    // Before the cases whose rebinds send real modifier presses, which can change the simulated key state later.
+    const bool previousImagesVisible = g_imageOverlaysVisible.exchange(true, std::memory_order_acq_rel);
+    g_config.imageOverlaysHotkey = { VK_RSHIFT, 'I' };
+    Sleep(260); // The toggle's own debounce.
+    const bool shiftIOpens = opensAfter({}, [](InputPlayer& input) {
+        input.Down(VK_RSHIFT);
+        input.Down('I');
+    });
+    const bool shiftIToggles = !g_imageOverlaysVisible.exchange(true, std::memory_order_acq_rel);
+    g_config.imageOverlaysHotkey.clear();
+
+    const bool plain = opensAfter({}, pressCtrlAnd('I'));
+    const bool ctrlToShift = opensAfter({ MakeEnabledRebind(VK_LCONTROL, VK_RSHIFT) }, pressHiddenCtrlI);
+    const bool ctrlToShiftOld = opensAfter({ oldCtrlToShift }, pressHiddenCtrlI);
+    const bool ctrlToF3 = opensAfter({ MakeEnabledRebind(VK_LCONTROL, VK_F3) }, pressHiddenCtrlI);
+    const bool iToJ = opensAfter({ MakeEnabledRebind('I', 'J') }, pressCtrlAnd('I'));
+    const bool jToI = opensAfter({ MakeEnabledRebind('J', 'I') }, pressCtrlAnd('J'));
+    const bool otherKeyAsCtrl = opensAfter({ MakeEnabledRebind('A', VK_LCONTROL) }, pressAThenI(false));
+    const bool bothCtrls = opensAfter({ MakeEnabledRebind('A', VK_LCONTROL) }, pressAThenI(true));
+    // The hook saw Ctrl+I, but Ctrl is already up when the window gets the I.
+    const auto pressLateI = [](DWORD timeOffset) {
+        return [timeOffset](InputPlayer& input) {
+            MSG message{};
+            PostMessageW(NULL, WM_NULL, 0, 0);
+            (void)PeekMessageW(&message, NULL, WM_NULL, WM_NULL, PM_REMOVE); // Gives GetMessageTime a time.
+            SetGuiHotkeyPhysicalPressTimeForTest(static_cast<DWORD>(GetMessageTime()) + timeOffset);
+            input.Down('I');
+            SetGuiHotkeyPhysicalPressTimeForTest(0);
+        };
+    };
+    const bool quickTap = opensAfter({ MakeEnabledRebind(VK_LCONTROL, VK_F3) }, pressLateI(0));
+    const bool otherPress = opensAfter({ MakeEnabledRebind(VK_LCONTROL, VK_F3) }, pressLateI(5));
+    // The Right Shift that Ctrl presses completes another hotkey with as many keys.
+    Sleep(260); // The toggle's own debounce would hide that it took the press.
+    g_config.imageOverlaysHotkey = { VK_RSHIFT, 'I' };
+    const auto pressCtrlAsShiftI = [](InputPlayer& input) {
+        input.DownSuppressed(VK_LCONTROL);
+        input.Down(VK_RSHIFT);
+        input.Down('I');
+    };
+    const bool beforeOtherHotkey = opensAfter({ MakeEnabledRebind(VK_LCONTROL, VK_RSHIFT) }, pressCtrlAsShiftI);
+    const bool imagesUntouched = g_imageOverlaysVisible.exchange(previousImagesVisible, std::memory_order_acq_rel);
+    g_config.imageOverlaysHotkey.clear();
+
+    g_showGui.store(previousShowGui, std::memory_order_release);
+    g_glInitialized.store(previousGlInitialized, std::memory_order_release);
+
+    Expect(plain, "Expected Ctrl+I to open the settings without rebinds.");
+    Expect(ctrlToShift && ctrlToShiftOld && ctrlToF3, "Expected Ctrl+I to open the settings whatever Ctrl is rebound to.");
+    Expect(iToJ, "Expected Ctrl+I to open the settings while I is rebound to J.");
+    Expect(!jToI, "Expected Ctrl+J not to open the settings while J is rebound to I.");
+    Expect(!otherKeyAsCtrl, "Expected a key that is rebound to Ctrl not to count as Ctrl for the settings.");
+    Expect(bothCtrls, "Expected Ctrl+I to open the settings while another key presses Ctrl too.");
+    Expect(quickTap, "Expected a quick Ctrl+I to open the settings although Ctrl is already up.");
+    Expect(!otherPress, "Expected an I without Ctrl not to open the settings after an earlier Ctrl+I.");
+    Expect(beforeOtherHotkey && imagesUntouched, "Expected the settings to go before a hotkey that only matches through the rebind.");
+    Expect(!shiftIOpens, "Expected the other hotkey not to open the settings.");
+    Expect(shiftIToggles, "Expected the other hotkey to work as usual otherwise.");
 }
 
 void RunKeyRebindRuntimeOldPauseOutputTest(TestRunMode runMode = TestRunMode::Automated) {
@@ -4324,6 +4495,19 @@ void RunKeyRebindRuntimeAltGrControlPassesThroughTest(TestRunMode runMode = Test
     input.Down(VK_LCONTROL);
     input.Up(VK_LCONTROL);
     Expect(input.Take(WM_KEYDOWN, VK_F3) == 1 && input.Take(WM_KEYUP, VK_F3) == 1, "Expected the real Left Ctrl to stay rebound.");
+
+    g_config.keyRebinds.rebinds.clear();
+    PublishTestHotkeys({ MakeTestModeHotkey({ VK_LCONTROL }, "Thin") });
+    NoteAltGrControlPressForTest(static_cast<DWORD>(GetMessageTime()));
+    input.Down(VK_LCONTROL);
+    input.Repeat(VK_LCONTROL);
+    input.Up(VK_LCONTROL);
+    Expect(GetPublishedCurrentModeId() == "Fullscreen", "Expected the repeats of the Ctrl that belongs to AltGr not to trigger a hotkey.");
+    input.Down(VK_LCONTROL);
+    Expect(GetPublishedCurrentModeId() == "Thin", "Expected the real Left Ctrl to trigger its hotkey.");
+    input.Repeat(VK_LCONTROL);
+    input.Up(VK_LCONTROL);
+    Expect(GetPublishedCurrentModeId() == "Fullscreen", "Expected a repeat of the real Left Ctrl to trigger its hotkey again.");
 }
 
 void RunKeyRebindRuntimeMouseMessagesCarryHeldButtonsTest(TestRunMode runMode = TestRunMode::Automated) {
@@ -4465,6 +4649,42 @@ void RunHotkeyRuntimeExclusionDetectsEarlyVulkanKeyTest(TestRunMode runMode = Te
 
     Expect(excluded == "Fullscreen", "Expected an excluded key pressed just before to block the hotkey.");
     Expect(GetPublishedCurrentModeId() == "Thin", "Expected the hotkey to fire once the excluded key is up.");
+}
+
+void RunHotkeyRuntimeResentVulkanKeyIsOnePressTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    Expect(CountVulkanFastPathCopiesOfResentKeyForTest(window.hwnd(), '1', false) == 1, "A normal key should be copied once.");
+    Expect(CountVulkanFastPathCopiesOfResentKeyForTest(window.hwnd(), '1', true) == 1,
+           "A key that a remapper swallows and sends again should reach the game as one press.");
+    Expect(!IsVulkanFastPathCopyQueuedWithoutFocusForTest(window.hwnd(), '1'), "A key should not be copied once the focus is gone.");
+    Expect(CountModifierReleaseRecordsAfterSwallowForTest(window.hwnd(), VK_LCONTROL) == 0,
+           "A swallowed Ctrl release should not leave a record for a later release.");
+}
+
+void RunHotkeyRuntimeLateVulkanCopyIsDroppedTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    PrepareRebindRuntimeCase("hotkey_runtime_late_vulkan_copy_is_dropped", {});
+    PublishTestHotkeys({ MakeTestModeHotkey({ 'X' }, "Thin") });
+    InputPlayer input(window.hwnd());
+    const LPARAM down = BuildTestKeyboardMessageLParam('X', true);
+    const UINT scanCode = (static_cast<UINT>(down) >> 16) & 0xFF;
+
+    // The native press arrives first and turns the mode on. Its late copy must not turn it off again.
+    input.Send(WM_KEYDOWN, 'X', down);
+    const std::string afterNative = GetPublishedCurrentModeId();
+    Sleep(150); // Longer than the debounce, which would hide a second press.
+    QueueLateVulkanFastPathCopyForTest('X', scanCode, static_cast<DWORD>(GetMessageTime()));
+    input.Send(WM_TOOLSCREEN_VULKAN_FAST_PATH_KEY, 0, 0);
+    const std::string afterLateCopy = GetPublishedCurrentModeId();
+    // A copy without an earlier native message still works.
+    input.Send(WM_KEYUP, 'X', BuildTestKeyboardMessageLParam('X', false));
+    Sleep(150);
+    QueueLateVulkanFastPathCopyForTest('X', scanCode, static_cast<DWORD>(GetMessageTime()) + 1000);
+    input.Send(WM_TOOLSCREEN_VULKAN_FAST_PATH_KEY, 0, 0);
+
+    Expect(afterNative == "Thin", "Expected the native press to switch the mode.");
+    Expect(afterLateCopy == "Thin", "Expected the late copy of a handled press to be dropped.");
+    Expect(GetPublishedCurrentModeId() == "Fullscreen", "Expected the next copied press to switch the mode back.");
 }
 
 void RunHotkeyRuntimeSettingsKeepPressedKeysTest(TestRunMode runMode = TestRunMode::Automated) {
@@ -4781,6 +5001,7 @@ void RunKeyRebindRuntimeSdlRelativeMouseTest(TestRunMode runMode = TestRunMode::
     };
 
     input.Down('A');
+    input.Repeat('A');
     const auto pressed = takeEvents();
     input.Send(WM_MBUTTONDOWN, MK_MBUTTON, MAKELPARAM(20, 20));
     const bool clickUnchanged = input.Take(WM_MBUTTONDOWN, MK_MBUTTON) == 1;
@@ -4826,7 +5047,7 @@ void RunKeyRebindRuntimeSdlRelativeMouseTest(TestRunMode runMode = TestRunMode::
     g_nativeCursorGrabbed.store(previousGrabbed, std::memory_order_release);
     SetSdlMouseApiForTest({});
 
-    Expect(pressed.size() == 1 && isButtonEvent(pressed[0], 0x401, 3), "Expected the rebind to queue an SDL right-button press.");
+    Expect(pressed.size() == 1 && isButtonEvent(pressed[0], 0x401, 3), "Expected the rebind to queue one SDL right-button press for the hold.");
     Expect(released.size() == 1 && isButtonEvent(released[0], 0x402, 3), "Expected the rebind to queue the matching release.");
     Expect(clickUnchanged, "Expected mouse messages not to report a button that SDL got as an event.");
     float wheelY = 0.0f;

@@ -573,6 +573,83 @@ sources = [ { type = "mirrorGroup", id = "Group" } ]
                       runMode);
 }
 
+// Gives every color in the table a value and an opacity of its own.
+static int ChangeEveryColor(toml::table& table, int& seed) {
+    int changed = 0;
+    for (auto&& [key, node] : table) {
+        if (toml::table* child = node.as_table()) {
+            changed += ChangeEveryColor(*child, seed);
+        } else if (toml::array* array = node.as_array()) {
+            const bool isColor = std::string_view(key.str()).ends_with("olor") && array->size() >= 3 && array->is_homogeneous<int64_t>();
+            if (isColor) {
+                seed = (seed + 7) % 200;
+                *array = toml::array{ seed + 1, seed + 2, seed + 3, seed + 4 };
+                ++changed;
+            } else {
+                for (toml::node& element : *array) {
+                    if (toml::table* child = element.as_table()) changed += ChangeEveryColor(*child, seed);
+                }
+            }
+        }
+    }
+    return changed;
+}
+
+void RunConfigLoadKeepsColorsTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    Config config;
+    Expect(LoadEmbeddedDefaultConfig(config), "Failed to load the default config.");
+    toml::table edited;
+    ConfigToToml(config, edited);
+    int seed = 0;
+    Expect(ChangeEveryColor(edited, seed) > 30, "Expected the config to contain many colors.");
+
+    Config reloaded;
+    ConfigFromToml(edited, reloaded);
+    toml::table saved;
+    ConfigToToml(reloaded, saved);
+    const auto print = [](const toml::table& table) {
+        std::ostringstream text;
+        text << table;
+        return text.str();
+    };
+    std::istringstream expected(print(edited));
+    std::istringstream actual(print(saved));
+    std::string expectedLine;
+    std::string actualLine;
+    while (std::getline(expected, expectedLine)) {
+        std::getline(actual, actualLine);
+        Expect(actualLine == expectedLine, "A color changed on reload: " + expectedLine + " became " + actualLine);
+    }
+}
+
+void RunConfigSaveKeepsNinjabrainHeaderColorTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    ResetGlobalTestState(PrepareCaseDirectory("config_save_keeps_ninjabrain_header_color"));
+    LoadConfig();
+    for (const bool storedInProfile : { true, false }) {
+        for (ProfileMetadata& profile : g_profilesConfig.profiles) profile.sections.ninjabrainOverlay = storedInProfile;
+        SaveProfilesConfig();
+        const Color chosen = storedInProfile ? Color{ 0.8f, 0.2f, 0.4f, 0.4f } : Color{ 0.2f, 0.6f, 0.0f, 0.0f };
+        g_config.ninjabrainOverlay.headerFillColor = chosen;
+        g_configIsDirty.store(true);
+        SaveConfigImmediate(true);
+        for (int restart = 0; restart < 2; ++restart) {
+            g_config = Config();
+            LoadConfig();
+            const Color& loaded = g_config.ninjabrainOverlay.headerFillColor;
+            ExpectFloatNear(loaded.r, chosen.r, "Expected the header color to survive a restart.", 0.003f);
+            ExpectFloatNear(loaded.g, chosen.g, "Expected the header color to survive a restart.", 0.003f);
+            ExpectFloatNear(loaded.b, chosen.b, "Expected the header color to survive a restart.", 0.003f);
+            ExpectFloatNear(loaded.a, chosen.a, "Expected the header opacity to survive a restart.", 0.003f);
+            // An unrelated change must not lose it either.
+            g_config.ninjabrainOverlay.x += 1;
+            g_configIsDirty.store(true);
+            SaveConfigImmediate(true);
+        }
+    }
+}
+
 void RunConfigLoadMissingRequiredModesTest(TestRunMode runMode = TestRunMode::Automated) {
     RunConfigLoadCase("config_load_missing_required_modes",
                       []() {
@@ -2704,14 +2781,8 @@ static std::set<std::string> SettingsWithOldBehavior(const Config& config) {
     const auto add = [&](bool isOld, const std::string& name) {
         if (isOld) { settings.insert(name); }
     };
-    add(!config.mouseSensitivityExact, "mouseSensitivity");
     add(!config.fpsLimitOnVulkan, "fpsLimit");
     add(config.keyRepeatLegacyAuto, "keyRepeat");
-    for (const ModeConfig& mode : config.modes) {
-        add(!mode.modeSensitivityExact, "mode " + mode.id);
-        add(!mode.modeSensitivityXExact, "mode " + mode.id + " X");
-        add(!mode.modeSensitivityYExact, "mode " + mode.id + " Y");
-    }
     for (const HotkeyConfig& hotkey : config.hotkeys) {
         const std::string name = "hotkey " + GetKeyComboString(hotkey.keys);
         add(!hotkey.conditions.ignoreStatesWithoutSource, name + " states");
@@ -2721,9 +2792,6 @@ static std::set<std::string> SettingsWithOldBehavior(const Config& config) {
     for (const SensitivityHotkeyConfig& hotkey : config.sensitivityHotkeys) {
         const std::string name = "sensitivity hotkey " + GetKeyComboString(hotkey.keys);
         add(!hotkey.conditions.ignoreStatesWithoutSource, name + " states");
-        add(!hotkey.sensitivityExact, name);
-        add(!hotkey.sensitivityXExact, name + " X");
-        add(!hotkey.sensitivityYExact, name + " Y");
     }
     for (const KeyRebind& rebind : config.keyRebinds.rebinds) {
         add(!rebind.sourceCountsForHotkeys, "rebind " + std::to_string(rebind.fromKey) + " source");
@@ -2836,18 +2904,13 @@ toKey = 4096 # Scroll up
 }
 
 static const std::set<std::string> kOlderVersionConfigOldSettings = {
-    "mouseSensitivity",
     "fpsLimit",
     "keyRepeat",
-    "mode Old",
-    "mode Old X",
     "hotkey " + GetKeyComboString({ 'X' }) + " states",
     "hotkey " + GetKeyComboString({ 'X' }) + " release",
     "hotkey " + GetKeyComboString({ VK_LCONTROL, VK_XBUTTON1 }) + " mouse button",
     "hotkey " + GetKeyComboString({ 'Z' }) + " mouse button",
     "sensitivity hotkey " + GetKeyComboString({ 'F' }) + " states",
-    "sensitivity hotkey " + GetKeyComboString({ 'F' }) + " X",
-    "sensitivity hotkey " + GetKeyComboString({ 'G' }),
     "rebind 162 source",
     "rebind 65 pause",
     "rebind 66 scroll",
@@ -2869,15 +2932,13 @@ void RunConfigOldBehaviorRoundTripTest(TestRunMode runMode = TestRunMode::Automa
     ExpectSettingsWithOldBehavior(roundTrip(config), kOlderVersionConfigOldSettings, "Saving and loading it");
 
     // The same values once the user has set all of them again.
-    config.mouseSensitivityExact = config.fpsLimitOnVulkan = true;
+    config.fpsLimitOnVulkan = true;
     config.keyRepeatLegacyAuto = false;
-    for (ModeConfig& mode : config.modes) { mode.modeSensitivityExact = mode.modeSensitivityXExact = mode.modeSensitivityYExact = true; }
     for (HotkeyConfig& hotkey : config.hotkeys) {
         hotkey.conditions.ignoreStatesWithoutSource = hotkey.cancelReleaseOnAnyKey = hotkey.blockGrabbedMouseButton = true;
     }
     for (SensitivityHotkeyConfig& hotkey : config.sensitivityHotkeys) {
         hotkey.conditions.ignoreStatesWithoutSource = true;
-        hotkey.sensitivityExact = hotkey.sensitivityXExact = hotkey.sensitivityYExact = true;
     }
     for (KeyRebind& rebind : config.keyRebinds.rebinds) { rebind.OnOutputKeyEdited(); }
     ExpectSettingsWithOldBehavior(config, {}, "Setting everything again");

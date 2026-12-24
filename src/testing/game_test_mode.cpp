@@ -1990,8 +1990,6 @@ void TestSensitivityOverrideScalesSdlMotion() {
         g_tempSensitivityOverride.active = active;
         g_tempSensitivityOverride.sensitivityX = active ? sensitivity : 1.0f;
         g_tempSensitivityOverride.sensitivityY = active ? sensitivity : 1.0f;
-        g_tempSensitivityOverride.exactX = true;
-        g_tempSensitivityOverride.exactY = true;
         g_tempSensitivityOverride.activeSensHotkeyIndex = -1;
     };
     // Injects relative moves and returns the total xrel the game received for them.
@@ -3431,6 +3429,10 @@ void RequestGameExit() {
 
 void RunAllTests() {
     AppendResultLine("{\"event\":\"start\",\"version\":\"" + JsonEscape(VersionString(g_gameVersion)) + "\"}");
+    // The window found at startup can be a hidden helper window. The one Toolscreen renders in is the game's.
+    if (WaitUntil([] { return g_subclassedHwnd.load(std::memory_order_acquire) != NULL; }, std::chrono::seconds(60))) {
+        s_gameWindow = g_subclassedHwnd.load(std::memory_order_acquire);
+    }
     if (!s_waitForTitle.empty()) {
         const bool reached = WaitUntil([] {
             wchar_t title[256] = {};

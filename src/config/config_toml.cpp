@@ -385,10 +385,6 @@ void ModeConfigFromTomlInternal(const toml::table& tbl, ModeConfig& cfg, const s
     cfg.separateXYSensitivity = GetOr(tbl, "separateXYSensitivity", ConfigDefaults::MODE_SEPARATE_XY_SENSITIVITY);
     cfg.modeSensitivityX = GetOr(tbl, "modeSensitivityX", ConfigDefaults::MODE_SENSITIVITY_X);
     cfg.modeSensitivityY = GetOr(tbl, "modeSensitivityY", ConfigDefaults::MODE_SENSITIVITY_Y);
-    // 1.0 is never scaled, so only other values saved by older versions need the old rounding.
-    cfg.modeSensitivityExact = GetOr(tbl, "modeSensitivityExact", cfg.modeSensitivity == 1.0f);
-    cfg.modeSensitivityXExact = GetOr(tbl, "modeSensitivityXExact", cfg.modeSensitivityX == 1.0f);
-    cfg.modeSensitivityYExact = GetOr(tbl, "modeSensitivityYExact", cfg.modeSensitivityY == 1.0f);
 
     cfg.slideMirrorsIn = GetOr(transitionSrc, "slideMirrorsIn", false);
 }
@@ -1545,9 +1541,6 @@ void ModeConfigToToml(const ModeConfig& cfg, toml::table& out) {
     out.insert("separateXYSensitivity", cfg.separateXYSensitivity);
     out.insert("modeSensitivityX", cfg.modeSensitivityX);
     out.insert("modeSensitivityY", cfg.modeSensitivityY);
-    out.insert("modeSensitivityExact", cfg.modeSensitivityExact);
-    out.insert("modeSensitivityXExact", cfg.modeSensitivityXExact);
-    out.insert("modeSensitivityYExact", cfg.modeSensitivityYExact);
 
 }
 
@@ -1684,9 +1677,6 @@ void SensitivityHotkeyConfigToToml(const SensitivityHotkeyConfig& cfg, toml::tab
     out.insert("separateXY", cfg.separateXY);
     out.insert("sensitivityX", cfg.sensitivityX);
     out.insert("sensitivityY", cfg.sensitivityY);
-    out.insert("sensitivityExact", cfg.sensitivityExact);
-    out.insert("sensitivityXExact", cfg.sensitivityXExact);
-    out.insert("sensitivityYExact", cfg.sensitivityYExact);
 
     toml::table conditionsTbl;
     HotkeyConditionsToToml(cfg.conditions, conditionsTbl);
@@ -1708,9 +1698,6 @@ void SensitivityHotkeyConfigFromToml(const toml::table& tbl, SensitivityHotkeyCo
     cfg.separateXY = GetOr(tbl, "separateXY", false);
     cfg.sensitivityX = GetOr(tbl, "sensitivityX", 1.0f);
     cfg.sensitivityY = GetOr(tbl, "sensitivityY", 1.0f);
-    cfg.sensitivityExact = GetOr(tbl, "sensitivityExact", cfg.sensitivity == 1.0f);
-    cfg.sensitivityXExact = GetOr(tbl, "sensitivityXExact", cfg.sensitivityX == 1.0f);
-    cfg.sensitivityYExact = GetOr(tbl, "sensitivityYExact", cfg.sensitivityY == 1.0f);
 
     if (auto t = GetTable(tbl, "conditions")) { HotkeyConditionsFromToml(*t, cfg.conditions); }
 
@@ -2220,6 +2207,10 @@ void KeyRebindsConfigToToml(const KeyRebindsConfig& cfg, toml::table& out) {
     for (const auto& key : cfg.toggleHotkey) { toggleHotkeyArr.push_back(static_cast<int64_t>(key)); }
     out.insert("toggleHotkey", toggleHotkeyArr);
 
+    out.insert("layoutScale", cfg.layoutScale);
+    out.insert("layoutPhysicalKeys", cfg.layoutPhysicalKeys);
+    out.insert("layoutKeyLabels", cfg.layoutKeyLabels);
+
     toml::array layoutExtraKeysArr;
     for (const auto& key : cfg.layoutExtraKeys) { layoutExtraKeysArr.push_back(static_cast<int64_t>(key)); }
     out.insert("layoutExtraKeys", layoutExtraKeysArr);
@@ -2262,6 +2253,13 @@ void KeyRebindsConfigFromToml(const toml::table& tbl, KeyRebindsConfig& cfg) {
         }
     }
     if (!hasToggleHotkey) { cfg.toggleHotkey = ConfigDefaults::GetDefaultKeyRebindsToggleHotkey(); }
+
+    const KeyRebindsConfig defaults;
+    cfg.layoutScale = GetOr(tbl, "layoutScale", defaults.layoutScale);
+    if (!std::isfinite(cfg.layoutScale)) { cfg.layoutScale = defaults.layoutScale; }
+    cfg.layoutScale = std::clamp(cfg.layoutScale, 0.6f, 3.0f);
+    cfg.layoutPhysicalKeys = std::clamp(GetOr(tbl, "layoutPhysicalKeys", defaults.layoutPhysicalKeys), 0, 2);
+    cfg.layoutKeyLabels = std::clamp(GetOr(tbl, "layoutKeyLabels", defaults.layoutKeyLabels), 0, 1);
 
     cfg.layoutExtraKeys.clear();
     if (auto arr = GetArray(tbl, "layoutExtraKeys")) {
@@ -2373,7 +2371,6 @@ void ConfigToToml(const Config& config, toml::table& out) {
     out.insert("allowCursorEscape", config.allowCursorEscape);
     out.insert("confineCursor", config.confineCursor);
     out.insert("mouseSensitivity", config.mouseSensitivity);
-    out.insert("mouseSensitivityExact", config.mouseSensitivityExact);
     out.insert("windowsMouseSpeed", config.windowsMouseSpeed);
     out.insert("hideAnimationsInGame", config.hideAnimationsInGame);
     out.insert("captureFakeCursor", config.captureFakeCursor);
@@ -2681,7 +2678,6 @@ void ConfigFromToml(const toml::table& tbl, Config& config) {
     config.allowCursorEscape = GetOr(tbl, "allowCursorEscape", ConfigDefaults::CONFIG_ALLOW_CURSOR_ESCAPE);
     config.confineCursor = GetOr(tbl, "confineCursor", false);
     config.mouseSensitivity = GetOr(tbl, "mouseSensitivity", ConfigDefaults::CONFIG_MOUSE_SENSITIVITY);
-    config.mouseSensitivityExact = GetOr(tbl, "mouseSensitivityExact", config.mouseSensitivity == 1.0f);
     config.windowsMouseSpeed = GetOr(tbl, "windowsMouseSpeed", ConfigDefaults::CONFIG_WINDOWS_MOUSE_SPEED);
     config.hideAnimationsInGame = GetOr(tbl, "hideAnimationsInGame", ConfigDefaults::CONFIG_HIDE_ANIMATIONS_IN_GAME);
     config.captureFakeCursor = GetOr(tbl, "captureFakeCursor", ConfigDefaults::CONFIG_CAPTURE_FAKE_CURSOR);
@@ -2804,7 +2800,6 @@ void ConfigFromToml(const toml::table& tbl, Config& config) {
             1.0f,
         };
         c.headerFillColor      = ColorFromTomlArray(nb->get_as<toml::array>("headerFillColor"), legacyHeaderFillColor);
-        c.headerFillColor.a    = 1.0f;
         c.coordsDisplay        = GetStringOr(*nb, "coordsDisplay",  "chunk");
         c.accentColor          = ColorFromTomlArray(nb->get_as<toml::array>("accentColor"),    Color{0.31f,0.86f,0.31f,1.0f});
         c.buttonColor          = ColorFromTomlArray(nb->get_as<toml::array>("buttonColor"),    Color{0.23f,0.26f,0.30f,1.0f});
@@ -3171,7 +3166,6 @@ const std::vector<std::string>& GetConfigTomlOrderedKeys() {
         "allowCursorEscape",
         "confineCursor",
         "mouseSensitivity",
-        "mouseSensitivityExact",
         "windowsMouseSpeed",
         "hideAnimationsInGame",
         "captureFakeCursor",
@@ -3245,9 +3239,6 @@ const std::vector<std::string>& GetModeTomlKeys() {
         "separateXYSensitivity",
         "modeSensitivityX",
         "modeSensitivityY",
-        "modeSensitivityExact",
-        "modeSensitivityXExact",
-        "modeSensitivityYExact",
     };
     return keys;
 }
