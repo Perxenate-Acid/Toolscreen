@@ -961,6 +961,7 @@ void RunProfileApplyFieldsRoundtripTest(TestRunMode runMode = TestRunMode::Autom
     g_config.mirrorGammaMode = MirrorGammaMode::AssumeLinear;
     g_config.mouseSensitivity = 3.5f;
     g_config.windowsMouseSpeed = 7;
+    g_config.trackingSpeed = 9;
     g_config.allowCursorEscape = true;
     g_config.confineCursor = true;
     g_config.useSystemKeyRepeat = true;
@@ -997,6 +998,7 @@ void RunProfileApplyFieldsRoundtripTest(TestRunMode runMode = TestRunMode::Autom
     Expect(dst.mirrorGammaMode == MirrorGammaMode::AssumeLinear, "mirrorGammaMode should roundtrip.");
     Expect(std::abs(dst.mouseSensitivity - 3.5f) < 0.01f, "mouseSensitivity should roundtrip.");
     Expect(dst.windowsMouseSpeed == 7, "windowsMouseSpeed should roundtrip.");
+    Expect(dst.trackingSpeed == 9, "trackingSpeed should roundtrip.");
     Expect(dst.allowCursorEscape, "allowCursorEscape should roundtrip.");
     Expect(dst.confineCursor, "confineCursor should roundtrip.");
     Expect(dst.useSystemKeyRepeat, "useSystemKeyRepeat should roundtrip.");
@@ -2876,10 +2878,10 @@ void RunLogConcurrentFlushKeepsLinesTest(TestRunMode runMode = TestRunMode::Auto
 
 void RunLogWindowsErrorTextTest(TestRunMode runMode = TestRunMode::Automated) {
     (void)runMode;
-    const std::string text = WindowsErrorText(ERROR_FILE_NOT_FOUND);
+    const std::string text = platform::GetSystemErrorText(ERROR_FILE_NOT_FOUND);
     Expect(!text.empty() && text.find_first_of("\r\n") == std::string::npos, "Expected the Windows message on one line.");
     Expect(WideToUtf8(Utf8ToWide(text)) == text, "Expected the Windows message as UTF-8.");
-    Expect(WindowsErrorText(0xDEADBEEF).empty(), "Unknown errors have no message.");
+    Expect(platform::GetSystemErrorText(static_cast<int>(0xDEADBEEF)).empty(), "Unknown errors have no message.");
 }
 
 void RunLogReleasedSlotReuseTest(TestRunMode runMode = TestRunMode::Automated) {
@@ -2916,6 +2918,92 @@ void RunLogReleasedSlotReuseTest(TestRunMode runMode = TestRunMode::Automated) {
            "Expected the other active instance to retain its owner file.");
     Expect(!ContainsFileName(fileNames, "latest-2.log.owner"),
            "Expected slot reuse to avoid allocating a higher-numbered latest log unnecessarily.");
+}
+
+void RunLogHeldLatestLogStaysTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ProcessQueuedArchivedLogCompressions();
+
+    const std::filesystem::path root = PrepareCaseDirectory("log_held_latest_log_stays");
+    ResetGlobalTestState(root);
+    const std::filesystem::path logsDirectory = root / "logs";
+    std::filesystem::create_directories(logsDirectory);
+    std::ofstream otherGame(logsDirectory / "latest.log", std::ios::binary);
+    otherGame << "log of a game that is still running" << std::flush;
+
+    uint64_t ticks = 0;
+    Expect(!platform::GetSettledFileWriteTicks((logsDirectory / "latest.log").wstring(), ticks), "A file that is being written is not settled.");
+
+    // Waiting for the held file would take 300 ms or more on top of the same work without one, which is slow by itself on a
+    // busy disk.
+    const std::filesystem::path freeDirectory = root / "free_logs";
+    const auto fastestClaim = [](const std::filesystem::path& directory) {
+        auto fastest = std::chrono::steady_clock::duration::max();
+        for (int i = 0; i < 5; ++i) {
+            const auto start = std::chrono::steady_clock::now();
+            ScopedLogSessionClaim claim(directory);
+            fastest = (std::min)(fastest, std::chrono::steady_clock::now() - start);
+        }
+        return fastest;
+    };
+    const auto withoutOtherGame = fastestClaim(freeDirectory);
+    const auto withOtherGame = fastestClaim(logsDirectory);
+    const auto toMs = [](auto duration) { return std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(duration).count()); };
+    Expect(withOtherGame < withoutOtherGame + std::chrono::milliseconds(200),
+           "A log that another program holds must not hold up the start of the game: " + toMs(withOtherGame) + " ms, and " +
+               toMs(withoutOtherGame) + " ms without it.");
+
+    ProcessQueuedArchivedLogCompressions();
+    const std::vector<std::string> fileNames = ListDirectoryFileNamesSorted(logsDirectory);
+    Expect(fileNames.size() == 1 && fileNames.front() == "latest.log", "A log that another program holds should not be archived.");
+
+    otherGame.close();
+    Expect(platform::GetSettledFileWriteTicks((logsDirectory / "latest.log").wstring(), ticks), "Expected the write time of the closed log.");
+}
+
+void RunLogOpenNextToOtherGameTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ProcessQueuedArchivedLogCompressions();
+
+    const std::filesystem::path root = PrepareCaseDirectory("log_open_next_to_other_game");
+    const std::filesystem::path logsDirectory = root / "toolscreen" / "logs";
+    std::filesystem::create_directories(logsDirectory);
+    ResetGlobalTestState(root / "toolscreen");
+    const std::filesystem::path previousDirectory = std::filesystem::current_path();
+    std::filesystem::current_path(root);
+    ScopeExit cleanup([&] {
+        std::filesystem::current_path(previousDirectory);
+        logFile.clear();
+    });
+
+    ScopedLogSessionClaim otherGame(logsDirectory);
+    const std::filesystem::path otherLog(otherGame.session().logFilePath);
+    std::ofstream otherStream(otherLog, std::ios::binary);
+    otherStream << "log of a game that is still running" << std::flush;
+    FlushLogs();
+
+    OpenLatestLog();
+    Expect(logFile.is_open(), "Expected a log file.");
+    Expect(std::filesystem::path(g_modeFilePath) == root / "toolscreen" / "mode.txt", "Expected mode.txt in the toolscreen folder.");
+    Log("line of this game");
+    lifecycle::CloseLog();
+    otherStream.close();
+
+    const std::string ownLog = ReadRawBytesFromDisk(logsDirectory / "latest-1.log");
+    Expect(ownLog.find("line of this game") != std::string::npos && ownLog.find("Toolscreen log session") != std::string::npos,
+           "Expected the lines of this game in latest-1.log.");
+    Expect(ownLog.find("Could not rename old log") == std::string::npos, "The log of another running game is no reason for a warning.");
+    Expect(ReadRawBytesFromDisk(otherLog) == "log of a game that is still running", "The log of the other game must stay as it is.");
+    ExpectVectorEquals(ListDirectoryFileNamesSorted(logsDirectory),
+                       std::vector<std::string>{ "latest-1.log", "latest.log", "latest.log.owner" },
+                       "Expected no archive and no owner file of the closed log.");
+
+    // The other game ends. Its log moves to the archive and this game takes the name.
+    otherGame.Release();
+    OpenLatestLog();
+    lifecycle::CloseLog();
+    Expect(ReadRawBytesFromDisk(otherLog).find("Toolscreen log session") != std::string::npos, "Expected latest.log to belong to this game.");
+    Expect(!std::filesystem::exists(logsDirectory / "latest-1.log"), "Expected the old logs in the archive.");
 }
 
 void RunImageLoadOutdatedDecodeDroppedTest(TestRunMode runMode = TestRunMode::Automated) {
@@ -3218,10 +3306,10 @@ void RunCustomCursorNamesTest(TestRunMode runMode = TestRunMode::Automated) {
     std::vector<std::string> missing;
     for (const std::wstring& name : names) {
         std::wstring path;
-        UINT loadType = 0;
+        bool isIcon = false;
         const std::string utf8 = Narrow(name);
         if (std::find(available.begin(), available.end(), utf8) == available.end() ||
-            !CursorTextures::GetCursorPathByName(utf8, path, loadType) || !std::filesystem::exists(path)) {
+            !CursorTextures::GetCursorPathByName(utf8, path, isIcon) || !std::filesystem::exists(path)) {
             missing.push_back(utf8);
         }
     }
@@ -3384,9 +3472,9 @@ void RunMinecraftVersionIdsTest(TestRunMode runMode = TestRunMode::Automated) {
 
     const std::filesystem::path arguments = root / "java arguments.txt";
     WriteTextFileUtf8(arguments, "-cp \"a.jar\"\nnet.minecraft.client.main.Main\n--version\n\"1.21.4\"\n");
-    const std::wstring read = ReadJavaArgumentFiles(L"\"C:\\Java\\bin\\java.exe\" -Xmx2G \"@" + arguments.wstring() + L"\" @missing.txt @@escaped");
+    const std::wstring read = ReadJavaArgumentFiles({ L"C:\\Java\\bin\\java.exe", L"-Xmx2G", L"@" + arguments.wstring(), L"@missing.txt", L"@@escaped" });
     Expect(read.find(L"--version\n1.21.4\n") != std::wstring::npos, "Expected the version flag from the argument file.");
-    Expect(ReadJavaArgumentFiles(L"java.exe --version 1.21.4").empty(), "Expected nothing without an argument file.");
+    Expect(ReadJavaArgumentFiles({ L"java.exe", L"--version", L"1.21.4" }).empty(), "Expected nothing without an argument file.");
 }
 
 void RunLogEarlyInitLinesTest(TestRunMode runMode = TestRunMode::Automated) {
@@ -3456,13 +3544,18 @@ void RunModeFileKeepsNewestModeTest(TestRunMode runMode = TestRunMode::Automated
         const std::string newest = "newest" + std::to_string(round);
         for (const char* mode : { "A", "B", "C", "D" }) { WriteCurrentModeToFile(mode); }
         WriteCurrentModeToFile(newest);
-        std::string text;
-        for (int wait = 0; wait < 100 && text != newest; ++wait) {
-            Sleep(5);
-            text = ReadTextFileUtf8(root / "mode.txt");
-        }
+        // Every switch writes the newest mode, so a late write can empty the file for a moment. An older mode would stay.
+        const auto becomesNewest = [&] {
+            for (int wait = 0; wait < 1000; ++wait) {
+                std::ifstream file(root / "mode.txt", std::ios::binary); // Not there before the first write
+                if (std::string(std::istreambuf_iterator<char>(file), {}) == newest) return true;
+                Sleep(5);
+            }
+            return false;
+        };
+        Expect(becomesNewest(), "The mode file should get the newest mode.");
         Sleep(10);
-        Expect(ReadTextFileUtf8(root / "mode.txt") == newest, "The mode file should keep the newest mode.");
+        Expect(becomesNewest(), "The mode file should keep the newest mode.");
     }
 }
 
@@ -3580,6 +3673,75 @@ void RunModeBorderlessFollowsWindowTest(TestRunMode runMode = TestRunMode::Autom
     ToggleBorderlessWindowedFullscreen(hwnd);
     Expect(isBorderless(), "A minimised window should be restored and made borderless.");
     DestroyWindow(hwnd);
+}
+
+void RunModePlatformWindowQueriesTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    // Fully transparent, as in the test above.
+    HWND hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE, L"STATIC", L"", WS_OVERLAPPEDWINDOW, 50, 50, 300, 200,
+                                nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    Expect(hwnd != nullptr, "Failed to create the test window.");
+    SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+    const WNDPROC previousOriginalWndProc = g_originalWndProc;
+    ScopeExit cleanup([&] {
+        g_originalWndProc = previousOriginalWndProc;
+        if (IsWindow(hwnd)) { DestroyWindow(hwnd); }
+    });
+
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    POINT origin{};
+    ClientToScreen(hwnd, &origin);
+    MONITORINFO monitor{ sizeof(monitor) };
+    GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor);
+
+    int width = 0;
+    int height = 0;
+    Expect(platform::GetClientSize(hwnd, width, height) && width == client.right && height == client.bottom, "Expected the size of the client area.");
+    ScreenRect rect;
+    Expect(platform::GetClientRectOnScreen(hwnd, rect) && rect.left == origin.x && rect.top == origin.y && rect.right == origin.x + width &&
+               rect.bottom == origin.y + height,
+           "Expected the client area in screen positions.");
+    Expect(platform::GetDisplayRect(hwnd, rect) && rect.left == monitor.rcMonitor.left && rect.top == monitor.rcMonitor.top &&
+               rect.right == monitor.rcMonitor.right && rect.bottom == monitor.rcMonitor.bottom,
+           "Expected the whole display of the window.");
+    int displayWidth = 0;
+    int displayHeight = 0;
+    Expect(GetMonitorSizeForWindow(hwnd, displayWidth, displayHeight) && displayWidth == rect.right - rect.left && displayHeight == rect.bottom - rect.top,
+           "Expected the size of that display.");
+
+    Expect(platform::IsWindowUsable(hwnd) && platform::IsWindowOfThisProcess(hwnd), "Expected a new window to be usable.");
+    Expect(platform::IsWindowUsable(GetDesktopWindow()) && !platform::IsWindowOfThisProcess(GetDesktopWindow()),
+           "The desktop belongs to another process.");
+    bool isWindowThread = true;
+    std::thread([&] { isWindowThread = platform::IsWindowThread(hwnd); }).join();
+    Expect(platform::IsWindowThread(hwnd) && !isWindowThread, "Only the thread that created the window handles its events.");
+
+    Expect(platform::HasWindowFrame(hwnd), "Expected a window with a title bar.");
+    platform::ToggleBorderless(hwnd);
+    Expect(!platform::HasWindowFrame(hwnd), "A borderless window has no title bar.");
+    platform::ToggleBorderless(hwnd);
+
+    const UINT toggleMessage = GetToolscreenBorderlessToggleMessageId();
+    MSG message{};
+    g_originalWndProc = nullptr;
+    Expect(!platform::QueueBorderlessToggle(hwnd) && !PeekMessageW(&message, hwnd, toggleMessage, toggleMessage, PM_REMOVE),
+           "Nothing would handle the request before Toolscreen has the window's messages.");
+    g_originalWndProc = &DefWindowProcW;
+    Expect(platform::QueueBorderlessToggle(hwnd) && PeekMessageW(&message, hwnd, toggleMessage, toggleMessage, PM_REMOVE),
+           "Expected the request to wait in the window's queue.");
+
+    ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+    Expect(platform::GetClientSize(hwnd, width, height) && width == 0 && height == 0, "A minimised window has no client area.");
+    Expect(!platform::GetClientRectOnScreen(hwnd, rect), "An empty client area has no place on the screen.");
+
+    DestroyWindow(hwnd);
+    for (const platform::WindowHandle window : { platform::WindowHandle(hwnd), platform::WindowHandle(nullptr) }) {
+        Expect(!platform::IsWindowUsable(window) && !platform::IsWindowOfThisProcess(window) && !platform::IsWindowThread(window) &&
+                   !platform::HasWindowFrame(window) && !platform::IsWindowFocused(window) && !platform::GetClientSize(window, width, height) &&
+                   !platform::GetClientRectOnScreen(window, rect) && !platform::RequestGameResize(window, 300, 200, "test"),
+               "A missing window should answer no to everything.");
+    }
 }
 
 void RunModeRenameUpdatesReferencesTest(TestRunMode runMode = TestRunMode::Automated) {

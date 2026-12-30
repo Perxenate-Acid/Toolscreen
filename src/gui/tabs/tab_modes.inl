@@ -10,7 +10,6 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
         ImGui::TextWrapped("%s", trc("modes.warning.resolution_change", g_gameVersion.valid ? g_gameVersion.major : 0,
                                        g_gameVersion.valid ? g_gameVersion.minor : 0,
                                        g_gameVersion.valid ? g_gameVersion.patch : 0));
-        ImGui::TextWrapped("%s", trc("modes.features_remain_functional"));
         ImGui::PopStyleColor();
         ImGui::Separator();
     }
@@ -139,10 +138,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
         const bool shouldResizePreemptiveEyeZoom = EqualsIgnoreCase(g_currentModeId, "Preemptive") && EqualsIgnoreCase(mode.id, "EyeZoom");
         if (!shouldResizeCurrentMode && !shouldResizePreemptiveEyeZoom) { return; }
 
-        HWND hwnd = g_minecraftHwnd.load(std::memory_order_relaxed);
-        if (!hwnd) { return; }
+        const platform::WindowHandle window = platform::GetGameWindow();
+        if (!window) { return; }
 
-        PublishConfigAndResizeActiveMode(hwnd, shouldResizeCurrentMode ? resizeSource : "gui:preemptive_eyezoom_sync");
+        PublishConfigAndResizeActiveMode(window, shouldResizeCurrentMode ? resizeSource : "gui:preemptive_eyezoom_sync");
     };
 
     // The pixel sizes that were replaced by a percentage, until the game closes.
@@ -153,6 +152,15 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
         float relativeHeight = 0.0f;
     };
     static std::unordered_map<std::string, ReplacedPixelSize> s_replacedPixelSizes;
+
+    // Call before Manual Pixel Size is toggled. The size in g_config can be from before the game had a window.
+    auto updatePixelSize = [](ModeConfig& mode) {
+        Config config;
+        config.modes = { mode };
+        RecalculateModeDimensions(config, GetCachedWindowWidth(), GetCachedWindowHeight());
+        mode.width = config.modes[0].width;
+        mode.height = config.modes[0].height;
+    };
 
     // Call after Manual Pixel Size was toggled. Turning it on again brings the old size back, unless the percentage was changed meanwhile.
     auto keepOrRestorePixelSize = [&](const ModeConfig& before, ModeConfig& mode) {
@@ -494,7 +502,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     ImGui::SeparatorText(trc("modes.images"));
                     for (const auto& imgConf : g_config.images) { renderSourceOption(ModeSourceType::Image, imgConf.name); }
                 }
-                if (!g_config.windowOverlays.empty()) {
+                if (platform::GetUiFeatures().windowOverlays && !g_config.windowOverlays.empty()) {
                     ImGui::SeparatorText(trc("modes.window_overlays"));
                     for (const auto& overlayConf : g_config.windowOverlays) {
                         renderSourceOption(ModeSourceType::WindowOverlay, overlayConf.name);
@@ -537,6 +545,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
 
                 bool useManualPixelSize = !mode.useRelativeSize;
                 if (ImGui::Checkbox((tr("modes.label.manual_pixel_size") + "##Fullscreen").c_str(), &useManualPixelSize)) {
+                    updatePixelSize(mode);
                     const ModeConfig before = mode;
                     mode.useRelativeSize = !useManualPixelSize;
                     mode.widthExpr.clear();
@@ -572,9 +581,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         displayedWidth = mode.width;
                         g_configIsDirty = true;
                         if (g_currentModeId == mode.id) {
-                            HWND hwnd = g_minecraftHwnd.load();
-                            if (hwnd) {
-                                PublishConfigAndResizeActiveMode(hwnd, "gui:fullscreen_width_slider");
+                            const platform::WindowHandle window = platform::GetGameWindow();
+                            if (window) {
+                                PublishConfigAndResizeActiveMode(window, "gui:fullscreen_width_slider");
                             }
                         }
                     }
@@ -603,9 +612,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         displayedHeight = mode.height;
                         g_configIsDirty = true;
                         if (g_currentModeId == mode.id) {
-                            HWND hwnd = g_minecraftHwnd.load();
-                            if (hwnd) {
-                                PublishConfigAndResizeActiveMode(hwnd, "gui:fullscreen_height_slider");
+                            const platform::WindowHandle window = platform::GetGameWindow();
+                            if (window) {
+                                PublishConfigAndResizeActiveMode(window, "gui:fullscreen_height_slider");
                             }
                         }
                     }
@@ -910,7 +919,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
 
                         ImGui::SameLine();
                         if (ImGui::Button((tr("button.browse") + "##ezov_" + std::to_string(ovi)).c_str())) {
-                            ImagePickerResult result = OpenImagePickerAndValidate(g_minecraftHwnd.load(), g_toolscreenPath, g_toolscreenPath);
+                            ImagePickerResult result = OpenImagePickerAndValidate(g_toolscreenPath, g_toolscreenPath);
                             if (result.completed) {
                                 if (result.success) {
                                     ov.path = result.path;
@@ -926,9 +935,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
 
                         // File-found badge
                         if (!ov.path.empty()) {
-                            std::wstring ovWpath = Utf8ToWide(ov.path);
-                            std::wstring ovFinalPath = (PathIsRelativeW(ovWpath.c_str()) && !g_toolscreenPath.empty())
-                                ? (g_toolscreenPath + L"\\" + ovWpath) : ovWpath;
+                            const std::wstring ovFinalPath = platform::ResolveConfiguredPath(g_toolscreenPath, Utf8ToWide(ov.path));
                             // A network path can take seconds to answer, so do not ask every frame.
                             static std::unordered_map<std::wstring, bool> s_overlayFileExists;
                             auto existsIt = s_overlayFileExists.find(ovFinalPath);
@@ -995,7 +1002,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
 
                 ImGui::Separator();
                 ImGui::Text(trc("label.placement"));
-                if (ImGui::Checkbox(trc("modes.eyezoom.use_custom_position"), &g_config.eyezoom.useCustomSizePosition)) { g_configIsDirty = true; }
+                const bool toggledCustomPosition =
+                    ImGui::Checkbox(trc("modes.eyezoom.use_custom_position"), &g_config.eyezoom.useCustomSizePosition);
+                RecordConfigSearchSectionInteractionRect("modes.eyezoom_custom_position");
                 ImGui::SameLine();
                 HelpMarker(trc("modes.eyezoom.tooltip.use_custom_position"));
 
@@ -1004,22 +1013,18 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                 int monitorWidth = screenWidth;
                 if (monitorWidth < 1) monitorWidth = 1;
 
+                if (toggledCustomPosition) {
+                    if (g_config.eyezoom.useCustomSizePosition && HasDefaultEyeZoomPlacement(g_config.eyezoom)) {
+                        SetAutomaticEyeZoomPlacement(g_config.eyezoom, mode.width, monitorWidth, monitorHeight);
+                    }
+                    g_configIsDirty = true;
+                }
+
                 if (!g_config.eyezoom.useCustomSizePosition) {
-                    int eyezoomModeWidth = mode.width;
-                    int eyezoomTargetFinalX = (monitorWidth - eyezoomModeWidth) / 2;
-                    if (eyezoomTargetFinalX < 1) eyezoomTargetFinalX = 1;
-
-                    int autoHorizontalMargin = eyezoomTargetFinalX / 10;
-                    int autoZoomAreaWidth = eyezoomTargetFinalX - (2 * autoHorizontalMargin);
-                    if (autoZoomAreaWidth < 1) autoZoomAreaWidth = 1;
-
-                    int autoVerticalMargin = monitorHeight / 8;
-                    int autoZoomAreaHeight = monitorHeight - (2 * autoVerticalMargin);
-                    if (autoZoomAreaHeight < 1) autoZoomAreaHeight = 1;
-
-                    int autoPosY = (monitorHeight - autoZoomAreaHeight) / 2;
-                    const std::string autoLayoutText =
-                        tr("label.auto_layout_format", autoHorizontalMargin, autoPosY, autoZoomAreaWidth, autoZoomAreaHeight);
+                    EyeZoomConfig automatic;
+                    SetAutomaticEyeZoomPlacement(automatic, mode.width, monitorWidth, monitorHeight);
+                    const std::string autoLayoutText = tr("label.auto_layout_format", automatic.positionX, automatic.positionY,
+                                                          automatic.zoomAreaWidth, automatic.zoomAreaHeight);
                     ImGui::TextDisabled("%s", autoLayoutText.c_str());
                 }
 
@@ -1320,7 +1325,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         ImGui::SameLine();
                         if (ImGui::Button((tr("button.browse") + "##eyezoom_bg").c_str())) {
                             ImagePickerResult result =
-                                OpenImagePickerAndValidate(g_minecraftHwnd.load(), g_toolscreenPath, g_toolscreenPath);
+                                OpenImagePickerAndValidate(g_toolscreenPath, g_toolscreenPath);
 
                             if (result.completed) {
                                 if (result.success) {
@@ -1634,7 +1639,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         ImGui::SameLine();
                         if (ImGui::Button((tr("button.browse") + "##preemptive_bg").c_str())) {
                             ImagePickerResult result =
-                                OpenImagePickerAndValidate(g_minecraftHwnd.load(), g_toolscreenPath, g_toolscreenPath);
+                                OpenImagePickerAndValidate(g_toolscreenPath, g_toolscreenPath);
 
                             if (result.completed) {
                                 if (result.success) {
@@ -1775,6 +1780,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     ImGui::Checkbox((tr("modes.label.manual_pixel_size") + "##Thin").c_str(), &useManualPixelSizeThin);
                 RecordConfigSearchSectionInteractionRect("modes.thin_manual_pixel_size");
                 if (toggledManualPixelSizeThin) {
+                    updatePixelSize(mode);
                     const ModeConfig before = mode;
                     mode.useRelativeSize = !useManualPixelSizeThin;
                     mode.widthExpr.clear();
@@ -1820,9 +1826,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         mode.width = (std::max)(thinMinWidthPx, static_cast<int>(mode.relativeWidth * static_cast<float>(screenWidth)));
                         g_configIsDirty = true;
                         if (g_currentModeId == mode.id) {
-                            HWND hwnd = g_minecraftHwnd.load();
-                            if (hwnd) {
-                                PublishConfigAndResizeActiveMode(hwnd, "gui:thin_width_slider");
+                            const platform::WindowHandle window = platform::GetGameWindow();
+                            if (window) {
+                                PublishConfigAndResizeActiveMode(window, "gui:thin_width_slider");
                             }
                         }
                     }
@@ -1851,9 +1857,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         mode.height = (std::max)(1, static_cast<int>(mode.relativeHeight * static_cast<float>(screenHeight)));
                         g_configIsDirty = true;
                         if (g_currentModeId == mode.id) {
-                            HWND hwnd = g_minecraftHwnd.load();
-                            if (hwnd) {
-                                PublishConfigAndResizeActiveMode(hwnd, "gui:thin_height_slider");
+                            const platform::WindowHandle window = platform::GetGameWindow();
+                            if (window) {
+                                PublishConfigAndResizeActiveMode(window, "gui:thin_height_slider");
                             }
                         }
                     }
@@ -2003,7 +2009,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         ImGui::SameLine();
                         if (ImGui::Button((tr("button.browse") + "##thin_bg").c_str())) {
                             ImagePickerResult result =
-                                OpenImagePickerAndValidate(g_minecraftHwnd.load(), g_toolscreenPath, g_toolscreenPath);
+                                OpenImagePickerAndValidate(g_toolscreenPath, g_toolscreenPath);
                             if (result.completed) {
                                 if (result.success) {
                                     mode.background.image = result.path;
@@ -2115,6 +2121,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
 
                 bool useManualPixelSizeWide = !mode.useRelativeSize;
                 if (ImGui::Checkbox((tr("modes.label.manual_pixel_size") + "##Wide").c_str(), &useManualPixelSizeWide)) {
+                    updatePixelSize(mode);
                     const ModeConfig before = mode;
                     mode.useRelativeSize = !useManualPixelSizeWide;
                     mode.widthExpr.clear();
@@ -2149,9 +2156,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         mode.width = (std::max)(1, static_cast<int>(mode.relativeWidth * static_cast<float>(screenWidth)));
                         g_configIsDirty = true;
                         if (g_currentModeId == mode.id) {
-                            HWND hwnd = g_minecraftHwnd.load();
-                            if (hwnd) {
-                                PublishConfigAndResizeActiveMode(hwnd, "gui:wide_width_slider");
+                            const platform::WindowHandle window = platform::GetGameWindow();
+                            if (window) {
+                                PublishConfigAndResizeActiveMode(window, "gui:wide_width_slider");
                             }
                         }
                     }
@@ -2178,9 +2185,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         mode.height = (std::max)(1, static_cast<int>(mode.relativeHeight * static_cast<float>(screenHeight)));
                         g_configIsDirty = true;
                         if (g_currentModeId == mode.id) {
-                            HWND hwnd = g_minecraftHwnd.load();
-                            if (hwnd) {
-                                PublishConfigAndResizeActiveMode(hwnd, "gui:wide_height_slider");
+                            const platform::WindowHandle window = platform::GetGameWindow();
+                            if (window) {
+                                PublishConfigAndResizeActiveMode(window, "gui:wide_height_slider");
                             }
                         }
                     }
@@ -2330,7 +2337,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         ImGui::SameLine();
                         if (ImGui::Button((tr("button.browse") + "##wide_bg").c_str())) {
                             ImagePickerResult result =
-                                OpenImagePickerAndValidate(g_minecraftHwnd.load(), g_toolscreenPath, g_toolscreenPath);
+                                OpenImagePickerAndValidate(g_toolscreenPath, g_toolscreenPath);
                             if (result.completed) {
                                 if (result.success) {
                                     mode.background.image = result.path;
@@ -2511,6 +2518,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
 
                 bool useManualPixelSize = !mode.useRelativeSize;
                 if (ImGui::Checkbox((tr("modes.label.manual_pixel_size") + "##CustomMode").c_str(), &useManualPixelSize)) {
+                    updatePixelSize(mode);
                     const ModeConfig before = mode;
                     mode.useRelativeSize = !useManualPixelSize;
                     mode.widthExpr.clear();
@@ -2561,9 +2569,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         g_configIsDirty = true;
 
                         if (g_currentModeId == mode.id) {
-                            HWND hwnd = g_minecraftHwnd.load();
-                            if (hwnd) {
-                                PublishConfigAndResizeActiveMode(hwnd, "gui:eyezoom_width_slider");
+                            const platform::WindowHandle window = platform::GetGameWindow();
+                            if (window) {
+                                PublishConfigAndResizeActiveMode(window, "gui:eyezoom_width_slider");
                             }
                         }
                     }
@@ -2596,9 +2604,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         g_configIsDirty = true;
 
                         if (g_currentModeId == mode.id) {
-                            HWND hwnd = g_minecraftHwnd.load();
-                            if (hwnd) {
-                                PublishConfigAndResizeActiveMode(hwnd, "gui:eyezoom_height_slider");
+                            const platform::WindowHandle window = platform::GetGameWindow();
+                            if (window) {
+                                PublishConfigAndResizeActiveMode(window, "gui:eyezoom_height_slider");
                             }
                         }
                     }
@@ -2794,7 +2802,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         ImGui::SameLine();
                         if (ImGui::Button((tr("button.browse") + "##mode_bg_" + mode.id).c_str())) {
                             ImagePickerResult result =
-                                OpenImagePickerAndValidate(g_minecraftHwnd.load(), g_toolscreenPath, g_toolscreenPath);
+                                OpenImagePickerAndValidate(g_toolscreenPath, g_toolscreenPath);
 
                             if (result.completed) {
                                 if (result.success) {

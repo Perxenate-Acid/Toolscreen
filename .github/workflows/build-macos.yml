@@ -1,0 +1,219 @@
+name: Build macOS
+
+on:
+  push:
+    paths-ignore:
+      - README.md
+      - 'docs/**'
+      - LICENSE
+      - '.github/ISSUE_TEMPLATE/**'
+  pull_request:
+    paths-ignore:
+      - README.md
+      - 'docs/**'
+      - LICENSE
+      - '.github/ISSUE_TEMPLATE/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Not a job of build.yml: its bundle job would wait for this one and keep Windows builds back when it fails.
+  macos:
+    name: Build universal package
+    # Fixed versions: a newer Xcode can drop x86_64 or change the C++ library.
+    runs-on: macos-26
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Restore CMake dependency cache
+        uses: actions/cache@v4
+        with:
+          path: out/build-macos/_deps
+          key: macos-build-deps-v1-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'CMakePresets.json') }}
+          restore-keys: |
+            macos-build-deps-v1-
+
+      # The Java of Minecraft 1.16.1, which has no version for Apple Silicon.
+      - name: Set up x64 Java 8
+        id: java_x64
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '8'
+          architecture: x64
+
+      - name: Set up arm64 Java 25
+        id: java_arm64_new
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+          architecture: arm64
+
+      # Last, because liblogger takes its headers from JAVA_HOME.
+      - name: Set up arm64 Java 17
+        id: java_arm64
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          architecture: arm64
+
+      - name: Install Rosetta
+        shell: bash
+        run: arch -x86_64 /usr/bin/true 2>/dev/null || sudo softwareupdate --install-rosetta --agree-to-license
+
+      # Tests, x86_64 tests and the package run even when an earlier one fails, so that one run shows every problem.
+      - name: Build
+        id: build
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p out/ci
+          bash ./build-macos.sh release 2>&1 | tee out/ci/build.log
+
+      - name: Run the tests
+        id: tests
+        shell: bash
+        run: ctest --preset macos-release
+
+      - name: List the skipped tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 scripts/ci_report_failures.py --skipped out/build-macos
+
+      - name: Run the tests as x86_64
+        id: tests_x64
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set +e
+          for tests in out/build-macos/bin/Release/toolscreen_*_tests; do
+            for test_case in $(arch -x86_64 "$tests" --list); do
+              echo "$(basename "$tests") $test_case"
+              arch -x86_64 "$tests" --run "$test_case" < /dev/null
+              result=$?
+              # 77 is a skipped test: no GPU
+              if [[ $result != 0 && $result != 77 ]]; then
+                echo "error: $(basename "$tests") $test_case ended with $result"
+              fi
+            done
+          done 2>&1 | tee out/ci/tests-x86_64.log
+          ! grep -q '^error: ' out/ci/tests-x86_64.log
+
+      - name: Package
+        id: package
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          bash ./build-macos.sh release --package 2>&1 | tee out/ci/package.log
+
+      - name: Load Toolscreen into Java
+        id: java
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          bash scripts/macos/check_package.sh out/package-macos/Toolscreen-*-macos \
+            "${{ steps.java_arm64.outputs.path }}" "${{ steps.java_arm64_new.outputs.path }}" "${{ steps.java_x64.outputs.path }}" \
+            2>&1 | tee out/ci/java.log
+
+      - name: Prepare the upload
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out/upload
+          for package in out/package-macos/*.zip; do
+            cp "$package" "out/upload/$(basename "$package" .zip)-not-legal-for-speedruns.zip"
+          done
+          tar -czf out/upload/Toolscreen-macos-dSYM.tar.gz -C out/package-macos Toolscreen.dylib.dSYM
+
+      - name: Upload the package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Toolscreen-macos-${{ github.sha }}-unsigned
+          if-no-files-found: error
+          retention-days: 7
+          path: out/upload/
+
+      # After the upload, so that a problem with the game or the screen of the machine does not hold the package back.
+      - name: Play Minecraft (Intel)
+        id: game_x64
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 -u scripts/macos/check_game.py x64 out/package-macos/Toolscreen-*-macos "${{ steps.java_x64.outputs.path }}" \
+            out/build-macos/bin/Release out/game/x64 2>&1 | tee out/ci/game-x64.log
+
+      - name: Play Minecraft (Apple Silicon)
+        id: game_arm64
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 -u scripts/macos/check_game.py arm64 out/package-macos/Toolscreen-*-macos "${{ steps.java_arm64.outputs.path }}" \
+            out/build-macos/bin/Release out/game/arm64 2>&1 | tee out/ci/game-arm64.log
+
+      - name: Use Toolscreen.app
+        id: app
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 -u scripts/macos/check_app.py out/package-macos/Toolscreen-*-macos out/build-macos/bin/Release out/game/app 2>&1 | tee out/ci/app.log
+
+      - name: Upload the pictures
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Minecraft-pictures-${{ github.sha }}
+          retention-days: 7
+          path: |
+            out/game/*/*.png
+            out/game/*/*.log
+
+      - name: Show what failed (build)
+        if: ${{ !cancelled() && steps.build.outcome == 'failure' }}
+        run: python3 scripts/ci_report_failures.py out/ci/build.log
+
+      - name: Show what failed (tests)
+        if: ${{ !cancelled() && steps.tests.outcome == 'failure' }}
+        run: python3 scripts/ci_report_failures.py out/build-macos
+
+      - name: Show what failed (x86_64 tests)
+        if: ${{ !cancelled() && steps.tests_x64.outcome == 'failure' }}
+        run: python3 scripts/ci_report_failures.py out/ci/tests-x86_64.log
+
+      - name: Show what failed (package)
+        if: ${{ !cancelled() && steps.package.outcome == 'failure' }}
+        run: python3 scripts/ci_report_failures.py out/ci/package.log
+
+      - name: Show what failed (Java)
+        if: ${{ !cancelled() && steps.java.outcome == 'failure' }}
+        run: python3 scripts/ci_report_failures.py out/ci/java.log
+
+      - name: Show what failed (app)
+        if: ${{ !cancelled() && steps.app.outcome == 'failure' }}
+        run: python3 scripts/ci_report_failures.py out/ci/app.log
+
+      - name: Show what failed (Minecraft, Intel)
+        if: ${{ !cancelled() && steps.game_x64.outcome == 'failure' }}
+        run: python3 scripts/ci_report_failures.py out/ci/game-x64.log out/game/x64/toolscreen.log out/game/x64/minecraft.log out/game/x64/console.log
+
+      - name: Show what failed (Minecraft, Apple Silicon)
+        if: ${{ !cancelled() && steps.game_arm64.outcome == 'failure' }}
+        run: python3 scripts/ci_report_failures.py out/ci/game-arm64.log out/game/arm64/toolscreen.log out/game/arm64/minecraft.log out/game/arm64/console.log

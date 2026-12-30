@@ -28,18 +28,11 @@ void UpdateCachedViewportMode();
 
 extern std::atomic<bool> g_logicThreadRunning;
 
-// Start the logic thread (call after config is loaded and HWND is known)
+// Start the logic thread (call after config is loaded and the game window is known)
 void StartLogicThread();
 
 // Stop the logic thread (call before DLL unload)
 void StopLogicThread();
-
-// These are updated by the logic thread and read by the render thread
-//   extern std::atomic<bool> g_graphicsHookDetected;
-//   extern std::atomic<HMODULE> g_graphicsHookModule;
-
-
-void PollObsGraphicsHook();
 
 void CheckWorldExitReset();
 
@@ -51,6 +44,8 @@ void ProcessPendingModeSwitch();
 void CheckGameStateReset();
 
 // Safe to call from any thread without locking
+// The only size to know before the game has a window
+void GetScreenSizeWithoutWindow(int& outW, int& outH);
 int GetCachedWindowWidth();
 int GetCachedWindowHeight();
 

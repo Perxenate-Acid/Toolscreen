@@ -3,7 +3,7 @@
 #endif
 #include "MinHook.h"
 #include "base64.h"
-#include "../src/common/lwjgl_thread_guard.h"
+#include "../src/platform/windows/lwjgl_thread_guard.h"
 #include <jni.h>
 #include <Windows.h>
 #include <winternl.h>
@@ -91,9 +91,15 @@ struct AnalyzedFile {
 std::mutex g_analyzedFilesMutex;
 std::unordered_map<std::wstring, AnalyzedFile> g_analyzedFiles;
 
+// The loader can give the same file with other capital letters when it is loaded again.
+std::wstring AnalyzedFileKey(std::wstring path) {
+    CharLowerBuffW(path.data(), static_cast<DWORD>(path.size()));
+    return path;
+}
+
 bool FindAnalyzedFile(const std::wstring& path, const FileStamp& stamp, AnalyzedFile& file) {
     std::lock_guard<std::mutex> lock(g_analyzedFilesMutex);
-    const auto it = g_analyzedFiles.find(path);
+    const auto it = g_analyzedFiles.find(AnalyzedFileKey(path));
     if (it == g_analyzedFiles.end() || !(it->second.stamp == stamp)) {
         return false;
     }
@@ -105,7 +111,7 @@ AnalyzedFile& AnalyzedFileEntry(const std::wstring& path, const FileStamp& stamp
     if (g_analyzedFiles.size() >= kMaxCachedFiles) {
         g_analyzedFiles.clear();
     }
-    AnalyzedFile& entry = g_analyzedFiles[path];
+    AnalyzedFile& entry = g_analyzedFiles[AnalyzedFileKey(path)];
     if (!(entry.stamp == stamp)) {
         entry = AnalyzedFile{ stamp };
     }
@@ -130,7 +136,7 @@ bool ClaimFileForLogging(const std::wstring& path, const FileStamp& stamp) {
 }
 
 #ifndef LIBLOGGER_VERSION_STR
-#define LIBLOGGER_VERSION_STR "1.1.2"
+#define LIBLOGGER_VERSION_STR "1.1.4"
 #endif
 
 // Version number
@@ -1547,92 +1553,101 @@ bool IsValidSha512(const std::wstring& hash) {
     });
 }
 
-void ReleaseUnhookedModules() noexcept;
+std::wstring GetLoadedModulePath(HMODULE hModule);
 
-void RunInitialScanOptimized() {
-    struct ReleaseOnExit {
-        ~ReleaseOnExit() { ReleaseUnhookedModules(); }
-    } releaseOnExit;
-
-    try {
-        // Wait for our process to have a window
-        if (!WaitForProcessWindow()) {
-            LogErrorToMinecraft("InitialScanError", "Process window not available after timeout");
-            return;
+// Returns what went wrong, or nothing. unreadable: the files that an earlier scan logged without a hash.
+std::string ScanLoadedModules(std::unordered_set<std::wstring>& unreadable) {
+    // Enumerate all modules
+    HANDLE snapshot = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
+        // A DLL load or unload during the snapshot makes it fail with this error.
+        if (snapshot != INVALID_HANDLE_VALUE || GetLastError() != ERROR_BAD_LENGTH) {
+            break;
         }
-        
-        // Log version number to Minecraft
-        LogToMinecraft("Running LibLogger v" + LIBLOGGER_VERSION + " for verification purposes");
+        Sleep(1);
+    }
+    ScopedHandle hModuleSnap(snapshot);
+    if (hModuleSnap.get() == INVALID_HANDLE_VALUE) {
+        return "Could not create module snapshot";
+    }
 
-        // Enumerate all modules
-        HANDLE snapshot = INVALID_HANDLE_VALUE;
-        for (int attempt = 0; attempt < 50; ++attempt) {
-            snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
-            // A DLL load or unload during the snapshot makes it fail with this error.
-            if (snapshot != INVALID_HANDLE_VALUE || GetLastError() != ERROR_BAD_LENGTH) {
-                break;
-            }
-            Sleep(1);
-        }
-        ScopedHandle hModuleSnap(snapshot);
-        if (hModuleSnap.get() == INVALID_HANDLE_VALUE) {
-            LogErrorToMinecraft("InitialScanError", "Could not create module snapshot");
-            return;
-        }
+    const ULONGLONG scanStart = GetTickCount64();
 
-        const ULONGLONG scanStart = GetTickCount64();
-
-        MODULEENTRY32W me32 = { sizeof(MODULEENTRY32W) };
-        
-        if (Module32FirstW(hModuleSnap.get(), &me32)) {
-            do {
-                try {
-                    FileStamp stamp;
-                    const bool hasStamp = ReadFileStamp(me32.szExePath, stamp);
-                    AnalyzedFile earlier = {};
-                    if (hasStamp && FindAnalyzedFile(me32.szExePath, stamp, earlier) && earlier.pathLogged) {
-                        continue;
-                    }
-
-                    // The game does its heaviest loading now, so reading and hashing let it go first, but not for long:
-                    // the log should be complete soon. A signature check at low priority can take 30 s on a busy CPU.
-                    if (GetTickCount64() - scanStart < 10000) {
-                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                    }
-                    ModuleFile file = ReadModuleFile(me32.szExePath);
-                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
-                    if (hasStamp && IsValidSha512(file.hash) && !ClaimFileForLogging(me32.szExePath, stamp)) {
-                        continue;
-                    }
-
-                    // Analyze module and log immediately using JNI references
-                    ModuleInfo info = AnalyzeModule(me32.szExePath, std::move(file));
-                    
-                    std::string hash = ConvertWcharToChar(info.hash);
-
-                    // Add to seen hashes cache
-                    if (IsValidSha512(info.hash)) {
-                        std::lock_guard<std::mutex> lock(g_seenHashesMutex);
-                        g_seenHashes.insert(hash);
-                    }
-
-                    LogModuleToMinecraft(info);
-                } catch (const std::exception& e) {
-                    LogErrorToMinecraft("ModuleAnalysisError", std::string("Initial Scan Module Analysis Error: ") + e.what());
-                } catch (...) {
-                    LogErrorToMinecraft("ModuleAnalysisError", "Initial Scan Module Analysis Error: Unknown exception");
+    MODULEENTRY32W me32 = { sizeof(MODULEENTRY32W) };
+    
+    if (Module32FirstW(hModuleSnap.get(), &me32)) {
+        do {
+            try {
+                // Toolhelp replaces the characters that are not in the code page of Windows. The loader has the real path.
+                std::wstring path = GetLoadedModulePath(me32.hModule);
+                if (path.empty()) {
+                    path = me32.szExePath;
                 }
-                
-            } while (Module32NextW(hModuleSnap.get(), &me32));
-        } else {
-            LogErrorToMinecraft("InitialScanError", "Could not enumerate first module");
-        }
+                FileStamp stamp;
+                const bool hasStamp = ReadFileStamp(path, stamp);
+                AnalyzedFile earlier = {};
+                if (hasStamp && FindAnalyzedFile(path, stamp, earlier) && earlier.pathLogged) {
+                    continue;
+                }
 
+                // The game does its heaviest loading now, so reading and hashing let it go first, but not for long:
+                // the log should be complete soon. A signature check at low priority can take 30 s on a busy CPU.
+                if (GetTickCount64() - scanStart < 10000) {
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                ModuleFile file = ReadModuleFile(path);
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+                const bool isNew = hasStamp && IsValidSha512(file.hash) ? ClaimFileForLogging(path, stamp) : unreadable.insert(path).second;
+                if (!isNew) {
+                    continue;
+                }
+
+                // Analyze module and log immediately using JNI references
+                ModuleInfo info = AnalyzeModule(path, std::move(file));
+                
+                std::string hash = ConvertWcharToChar(info.hash);
+
+                // Add to seen hashes cache
+                if (IsValidSha512(info.hash)) {
+                    std::lock_guard<std::mutex> lock(g_seenHashesMutex);
+                    g_seenHashes.insert(hash);
+                }
+
+                LogModuleToMinecraft(info);
+            } catch (const std::exception& e) {
+                LogErrorToMinecraft("ModuleAnalysisError", std::string("Initial Scan Module Analysis Error: ") + e.what());
+            } catch (...) {
+                LogErrorToMinecraft("ModuleAnalysisError", "Initial Scan Module Analysis Error: Unknown exception");
+            }
+            
+        } while (Module32NextW(hModuleSnap.get(), &me32));
+    } else {
+        return "Could not enumerate first module";
+    }
+    return "";
+}
+
+std::atomic<bool> g_initialScanEnded{false};
+
+// The first scan is for DLLs that the game unloads before it has a window. The second one finds what the hooks and the
+// first scan missed, or logged under another path. This thread stays until then, because the end of a thread can crash LWJGL.
+void RunInitialScan() {
+    try {
+        std::unordered_set<std::wstring> unreadable;
+        ScanLoadedModules(unreadable);
+        if (WaitForProcessWindow()) {
+            const std::string problem = ScanLoadedModules(unreadable);
+            if (!problem.empty()) {
+                LogErrorToMinecraft("InitialScanError", problem);
+            }
+        }
     } catch (const std::exception& e) {
         LogErrorToMinecraft("InitialScanFatalError", std::string("Initial Scan Fatal Error: ") + e.what());
     } catch (...) {
         LogErrorToMinecraft("InitialScanFatalError", "Initial Scan Fatal Error: Unknown exception");
     }
+    g_initialScanEnded.store(true);
 }
 
 std::wstring GetLoadedModulePath(HMODULE hModule) {
@@ -1697,6 +1712,49 @@ void ForgetQueuedModulePaths() {
     g_queuedModulePaths.clear();
 }
 
+void AnalyzeLoadedModule(const std::wstring& path) {
+    try {
+        FileStamp stamp;
+        const bool hasStamp = ReadFileStamp(path, stamp);
+        AnalyzedFile earlier = {};
+        if (hasStamp && FindAnalyzedFile(path, stamp, earlier) && earlier.signerKnown) {
+            return;
+        }
+
+        ModuleFile file = ReadModuleFile(path);
+        std::string hash = ConvertWcharToChar(file.hash);
+
+        // Hash failures must not deduplicate unrelated modules under a
+        // shared error string.
+        if (IsValidSha512(file.hash)) {
+            bool isNew = false;
+            {
+                std::lock_guard<std::mutex> lock(g_seenHashesMutex);
+                isNew = g_seenHashes.insert(hash).second;
+            }
+            if (!isNew) {
+                if (hasStamp) {
+                    RememberAnalyzedFile(path, stamp, true);
+                }
+                return;
+            }
+            if (hasStamp && !ClaimFileForLogging(path, stamp)) {
+                return;
+            }
+        } else {
+            // Let the next load try again.
+            ForgetQueuedModulePaths();
+        }
+
+        ModuleInfo info = AnalyzeModule(path, std::move(file));
+        LogModuleToMinecraft(info);
+    } catch (const std::exception& e) {
+        LogErrorToMinecraft("ModuleAnalysisError", std::string(e.what()));
+    } catch (...) {
+        LogErrorToMinecraft("ModuleAnalysisError", "Unknown exception");
+    }
+}
+
 void HandleLoadedModule(HMODULE hModule) noexcept {
     if (!hModule || IsProcessShuttingDown()) return;
 
@@ -1721,48 +1779,7 @@ void HandleLoadedModule(HMODULE hModule) noexcept {
         }
 
         // Defer expensive module analysis to the analysis worker.
-        QueueModuleAnalysis([path = std::move(loadedPath)]() {
-            try {
-                FileStamp stamp;
-                const bool hasStamp = ReadFileStamp(path, stamp);
-                AnalyzedFile earlier = {};
-                if (hasStamp && FindAnalyzedFile(path, stamp, earlier) && earlier.signerKnown) {
-                    return;
-                }
-
-                ModuleFile file = ReadModuleFile(path);
-                std::string hash = ConvertWcharToChar(file.hash);
-
-                // Hash failures must not deduplicate unrelated modules under a
-                // shared error string.
-                if (IsValidSha512(file.hash)) {
-                    bool isNew = false;
-                    {
-                        std::lock_guard<std::mutex> lock(g_seenHashesMutex);
-                        isNew = g_seenHashes.insert(hash).second;
-                    }
-                    if (!isNew) {
-                        if (hasStamp) {
-                            RememberAnalyzedFile(path, stamp, true);
-                        }
-                        return;
-                    }
-                    if (hasStamp && !ClaimFileForLogging(path, stamp)) {
-                        return;
-                    }
-                } else {
-                    // Let the next load try again.
-                    ForgetQueuedModulePaths();
-                }
-
-                ModuleInfo info = AnalyzeModule(path, std::move(file));
-                LogModuleToMinecraft(info);
-            } catch (const std::exception& e) {
-                LogErrorToMinecraft("ModuleAnalysisError", std::string(e.what()));
-            } catch (...) {
-                LogErrorToMinecraft("ModuleAnalysisError", "Unknown exception");
-            }
-        });
+        QueueModuleAnalysis([path = std::move(loadedPath)]() { AnalyzeLoadedModule(path); });
     } catch (const std::exception& e) {
         try {
             LogErrorToMinecraft("ModuleAnalysisError", std::string(e.what()));
@@ -1777,7 +1794,7 @@ void HandleLoadedModule(HMODULE hModule) noexcept {
 }
 
 // The LoadLibrary hooks miss DLLs that Windows components load through KernelBase and DLLs that come in as another
-// DLL's imports. The loader reports those too, so they are logged as well, without a signature check.
+// DLL's imports. The loader reports those too, so they are logged as well. Once the game runs, without a signature check.
 struct LdrDllLoadedData {
     ULONG flags;
     const UNICODE_STRING* fullDllName;
@@ -1787,10 +1804,6 @@ struct LdrDllLoadedData {
 };
 using LdrDllNotificationFn = VOID(CALLBACK*)(ULONG reason, const LdrDllLoadedData* data, PVOID context);
 constexpr ULONG kLdrDllNotificationReasonLoaded = 1;
-
-std::mutex g_unhookedModulesMutex;
-std::vector<std::wstring> g_unhookedModules;
-bool g_unhookedModulesReleased = false;
 
 // Set while this thread is inside a hooked LoadLibrary call.
 thread_local std::vector<std::wstring>* g_hookedLoadModules = nullptr;
@@ -1825,30 +1838,11 @@ void QueueUnhookedModule(std::wstring modulePath) {
     });
 }
 
-// The initial scan logs everything that is still loaded with its signer. Hold these until it ends to avoid duplicates.
 void HandleUnhookedModule(std::wstring modulePath) {
-    {
-        std::lock_guard<std::mutex> lock(g_unhookedModulesMutex);
-        if (!g_unhookedModulesReleased) {
-            g_unhookedModules.push_back(std::move(modulePath));
-            return;
-        }
-    }
-    QueueUnhookedModule(std::move(modulePath));
-}
-
-void ReleaseUnhookedModules() noexcept {
-    try {
-        std::vector<std::wstring> modules;
-        {
-            std::lock_guard<std::mutex> lock(g_unhookedModulesMutex);
-            g_unhookedModulesReleased = true;
-            modules.swap(g_unhookedModules);
-        }
-        for (std::wstring& modulePath : modules) {
-            QueueUnhookedModule(std::move(modulePath));
-        }
-    } catch (...) {
+    if (g_initialScanEnded.load()) {
+        QueueUnhookedModule(std::move(modulePath));
+    } else {
+        QueueModuleAnalysis([path = std::move(modulePath)]() { AnalyzeLoadedModule(path); });
     }
 }
 
@@ -2078,6 +2072,7 @@ void HookKernelBaseLoadLibrary(void* target) {
 }
 
 void RunBackgroundWorkers() {
+    LogToMinecraft("Running LibLogger v" + LIBLOGGER_VERSION + " for verification purposes");
     try {
         std::thread(RunModuleAnalysisWorker).detach();
     } catch (const std::exception& e) {
@@ -2086,12 +2081,12 @@ void RunBackgroundWorkers() {
         LogErrorToMinecraft("ModuleAnalysisFatalError", "Failed to start module analysis: Unknown exception");
     }
     try {
-        std::thread(RunInitialScanOptimized).detach();
+        std::thread(RunInitialScan).detach();
     } catch (const std::exception& e) {
-        ReleaseUnhookedModules();
+        g_initialScanEnded.store(true);
         LogErrorToMinecraft("InitialScanFatalError", std::string("Failed to start initial scan: ") + e.what());
     } catch (...) {
-        ReleaseUnhookedModules();
+        g_initialScanEnded.store(true);
         LogErrorToMinecraft("InitialScanFatalError", "Failed to start initial scan: Unknown exception");
     }
     RunJniLogWorker();
@@ -2102,12 +2097,40 @@ DWORD WINAPI BackgroundWorkerThreadProc(LPVOID) {
     return 0;
 }
 
+bool g_inactive = false;
+
+// Toolscreen's wrapper only wants to know whether Java can load this file.
+bool IsCheckOnly() {
+    return GetEnvironmentVariableW(L"TOOLSCREEN_CHECK_ONLY", nullptr, 0) != 0;
+}
+
+// For -agentpath. DllMain has done the work. Any other return value ends the game.
+extern "C" JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM*, char*, void*) {
+    if (g_inactive && !IsCheckOnly()) fprintf(stderr, "[LibLogger] Could not start.\n");
+    return JNI_OK;
+}
+
+// What DllMain returns when a step fails. FALSE lets an injector try again, but Java ends when it cannot load an agent.
+BOOL FailedStart() {
+    // A game that a mod started again gets the agent from this variable.
+    static wchar_t options[32767];
+    GetEnvironmentVariableW(L"JDK_JAVA_OPTIONS", options, 32767);
+    for (const wchar_t* text : {static_cast<const wchar_t*>(GetCommandLineW()), static_cast<const wchar_t*>(options)}) {
+        const wchar_t* const agent = wcsstr(text, L"-agentpath:");
+        if (agent && wcsstr(agent, L"liblogger")) return TRUE;
+    }
+    return FALSE;
+}
+
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved) {
+    if (g_inactive) return TRUE;
     if (ul_reason_for_call == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
+        g_inactive = true;
+        if (IsCheckOnly()) return TRUE;
 
         // Initialize MinHook
-        if (MH_Initialize() != MH_OK) return FALSE;
+        if (MH_Initialize() != MH_OK) return FailedStart();
 
         void* kernelBaseLoadLibrary =
             reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "LoadLibraryExW"));
@@ -2119,13 +2142,13 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             MH_CreateHook(&LoadLibraryExW, &DetourLoadLibraryExW, reinterpret_cast<LPVOID*>(&pOriginalLoadLibraryExW)) != MH_OK ||
             MH_CreateHook(&LoadLibraryExA, &DetourLoadLibraryExA, reinterpret_cast<LPVOID*>(&pOriginalLoadLibraryExA)) != MH_OK) {
             MH_Uninitialize();
-            return FALSE;
+            return FailedStart();
         }
 
         // Enable all hooks
         if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
             MH_Uninitialize();
-            return FALSE;
+            return FailedStart();
         }
 
         // On ARM64 the hooks above can follow kernel32's stubs into KernelBase. They cover every load then.
@@ -2144,9 +2167,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             StopDllNotifications();
             MH_DisableHook(MH_ALL_HOOKS);
             MH_Uninitialize();
-            return FALSE;
+            return FailedStart();
         }
         CloseHandle(backgroundThread);
+        g_inactive = false;
 
     } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
         g_shuttingDown.store(true, std::memory_order_release);

@@ -717,6 +717,169 @@ void RunModeMirrorRenderTransparentOutputBorderTest(TestRunMode runMode = TestRu
     CleanupShaders();
 }
 
+// Compares each pixel of a mirror with a slow and simple calculation: a pixel belongs to the border when a matched one is within its width.
+void RunModeMirrorRenderBorderVariantsTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (!g_hasModernGL) { std::cout << "SKIP (no GL 3.3+)" << std::endl; return; }
+    ResetGlobalTestState(PrepareCaseDirectory("mode_mirror_render_border_variants"));
+
+    constexpr int kCaptureW = 13, kCaptureH = 9;
+    const SimulatedOverlayGeometry geometry{ "border-variants", 420, 300, 0, 0, 420, 300 };
+    std::vector<unsigned char> pixels = MakeSolidRgbaPixels(geometry.fullW, geometry.fullH, 0, 0, 255);
+    const auto matches = [](int x, int y) { // From the top left of the capture area
+        return x >= 0 && y >= 0 && x < kCaptureW && y < kCaptureH && (x * 7 + y * 5 + x * y) % 11 == 0;
+    };
+    for (int y = 0; y < kCaptureH; ++y) {
+        for (int x = 0; x < kCaptureW; ++x) {
+            if (!matches(x, y)) { continue; }
+            unsigned char* const pixel = &pixels[(static_cast<size_t>(geometry.fullH - 1 - y) * geometry.fullW + x) * 4];
+            pixel[1] = 255;
+            pixel[2] = 0;
+        }
+    }
+    ScopedTexture2D source(geometry.fullW, geometry.fullH, pixels);
+
+    struct Variant { int thickness; float scaleX, scaleY; };
+    const Variant variants[] = { { 1, 1, 1 }, { 1, 4, 4 }, { 2, 1, 1 }, { 2, 2, 2 }, { 2, 3, 2 }, { 2, 2.3f, 1.7f }, { 2, 8, 8 }, { 3, 1, 4 },
+                                 { 3, 4.4f, 3.3f }, { 5, 2, 2 }, { 5, 5, 5 }, { 6, 4, 4 }, { 7, 3, 3 }, { 9, 1, 1 }, { 12, 4, 4 } };
+    int number = 0;
+    for (const Variant& variant : variants) {
+        for (const bool passthrough : { false, true }) {
+            MirrorConfig mirror = MakeMirrorRenderTestConfig("Variant " + std::to_string(++number), kCaptureW, kCaptureH, "topLeftScreen", 20, 30, 1.0f);
+            mirror.rawOutput = false;
+            mirror.colorPassthrough = passthrough;
+            mirror.output.separateScale = true;
+            mirror.output.scaleX = variant.scaleX;
+            mirror.output.scaleY = variant.scaleY;
+            mirror.border.dynamicThickness = variant.thickness;
+            mirror.colors.targetColors = { { 0.0f, 1.0f, 0.0f, 1.0f } };
+            mirror.colors.output = { 1.0f, 1.0f, 0.0f, 1.0f };
+            mirror.colors.border = { 1.0f, 0.0f, 0.0f, 1.0f };
+            mirror.colorSensitivity = 0.2f;
+            ModeConfig mode;
+            mode.id = "Border " + std::to_string(number);
+            mode.width = geometry.fullW;
+            mode.height = geometry.fullH;
+            mode.sources = { { ModeSourceType::Mirror, mirror.name } };
+            g_config.defaultMode = mode.id;
+            g_config.mirrors = { mirror };
+            g_config.modes = { mode };
+            g_configLoaded.store(true, std::memory_order_release);
+            InitializeMirrorRenderTestResources();
+
+            const std::string name = "thickness " + std::to_string(variant.thickness) + ", scale " + std::to_string(variant.scaleX) + " x " +
+                                     std::to_string(variant.scaleY) + (passthrough ? ", own colors" : "");
+            RenderModeOverlayFrameToSimulatedSurface(window, g_config, mode, geometry, source.id(), [&](const SurfaceSize& surface) {
+                std::vector<unsigned char> shown(static_cast<size_t>(surface.width) * surface.height * 4);
+                glReadPixels(0, 0, surface.width, surface.height, GL_RGBA, GL_UNSIGNED_BYTE, shown.data());
+                const int n = variant.thickness;
+                const int textureW = kCaptureW + 2 * n, textureH = kCaptureH + 2 * n;
+                const int width = static_cast<int>(textureW * variant.scaleX), height = static_cast<int>(textureH * variant.scaleY);
+                const ExpectedMirrorRect rect = GetCachedMirrorRect(mirror.name);
+                Expect(rect.width == width && rect.height == height, name + ": unexpected size.");
+
+                // The place in the texture. Exactly between two of its pixels, a graphics card may choose either.
+                bool unclear = false;
+                const auto toTexture = [&](int position, int size, int textureSize) {
+                    const double place = (position + 0.5) * textureSize / size;
+                    if (std::abs(place - std::round(place)) < 1e-3) { unclear = true; }
+                    return static_cast<int>(std::floor(place)) - n;
+                };
+                int compared = 0;
+                for (int y = 0; y < height; ++y) {
+                    for (int x = 0; x < width; ++x) {
+                        unclear = false;
+                        const bool inside = matches(toTexture(x, width, textureW), toTexture(y, height, textureH));
+                        bool border = false;
+                        for (int dy = -n; dy <= n && !border; ++dy) {
+                            for (int dx = -n; dx <= n && !border; ++dx) {
+                                border = matches(toTexture(x + dx, width, textureW), toTexture(y + dy, height, textureH));
+                            }
+                        }
+                        if (unclear) { continue; }
+                        ++compared;
+                        const unsigned char* const pixel =
+                            &shown[(static_cast<size_t>(surface.height - 1 - (rect.y + y)) * surface.width + rect.x + x) * 4];
+                        const Color expected = inside   ? (passthrough ? Color{ 0.0f, 1.0f, 0.0f, 1.0f } : mirror.colors.output)
+                                               : border ? mirror.colors.border
+                                                        : kExpectedRenderSurfaceClear;
+                        const Color actual{ pixel[0] / 255.0f, pixel[1] / 255.0f, pixel[2] / 255.0f, 1.0f };
+                        Expect(IsColorNear(actual, expected, 0.02f),
+                               name + ": wrong color at " + std::to_string(x) + "," + std::to_string(y) + (inside ? " inside." : border ? " in the border." : " outside."));
+                    }
+                }
+                Expect(compared > width * height / 2, name + ": too few pixels were compared.");
+            });
+        }
+    }
+    CleanupGPUResources();
+    CleanupShaders();
+}
+
+// A static border shows only while the mirror has a matched pixel.
+void RunModeMirrorRenderStaticBorderContentTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (!g_hasModernGL) { std::cout << "SKIP (no GL 3.3+)" << std::endl; return; }
+    ResetGlobalTestState(PrepareCaseDirectory("mode_mirror_render_static_border_content"));
+
+    const SimulatedOverlayGeometry geometry{ "static-border", 320, 200, 0, 0, 320, 200 };
+    std::vector<unsigned char> onePixel = MakeSolidRgbaPixels(geometry.fullW, geometry.fullH, 0, 0, 255);
+    unsigned char* const matched = &onePixel[(static_cast<size_t>(geometry.fullH - 1 - 5) * geometry.fullW + 13) * 4];
+    matched[1] = 255;
+    matched[2] = 0;
+    ScopedTexture2D withContent(geometry.fullW, geometry.fullH, onePixel);
+    ScopedTexture2D withoutContent(geometry.fullW, geometry.fullH, MakeSolidRgbaPixels(geometry.fullW, geometry.fullH, 0, 0, 255));
+
+    int number = 0;
+    for (const bool passthrough : { false, true }) {
+        for (const float outputAlpha : { 1.0f, 0.0f }) {
+            for (const bool hide : { false, true }) {
+                MirrorConfig mirror = MakeMirrorRenderTestConfig("Static " + std::to_string(++number), 20, 10, "topLeftScreen", 60, 60, 4.0f);
+                mirror.rawOutput = false;
+                mirror.colorPassthrough = passthrough;
+                mirror.hideWhenOutputTransparent = hide;
+                mirror.border.type = MirrorBorderType::Static;
+                mirror.border.staticShape = MirrorBorderShape::Rectangle;
+                mirror.border.staticThickness = 6;
+                mirror.border.staticColor = { 1.0f, 0.0f, 0.0f, 1.0f };
+                mirror.colors.targetColors = { { 0.0f, 1.0f, 0.0f, 1.0f } };
+                mirror.colors.output = { 1.0f, 1.0f, 0.0f, outputAlpha };
+                mirror.colorSensitivity = 0.2f;
+                ModeConfig mode;
+                mode.id = "Static " + std::to_string(number);
+                mode.width = geometry.fullW;
+                mode.height = geometry.fullH;
+                mode.sources = { { ModeSourceType::Mirror, mirror.name } };
+                g_config.defaultMode = mode.id;
+                g_config.mirrors = { mirror };
+                g_config.modes = { mode };
+                g_configLoaded.store(true, std::memory_order_release);
+                InitializeMirrorRenderTestResources();
+
+                const auto showsBorder = [&](GLuint texture) {
+                    bool shown = false;
+                    for (int frame = 0; frame < 5; ++frame) { // The answer of the graphics card comes some frames later.
+                        RenderModeOverlayFrameToSimulatedSurface(window, g_config, mode, geometry, texture, [&](const SurfaceSize& surface) {
+                            const ExpectedMirrorRect rect = GetCachedMirrorRect(mirror.name);
+                            shown = IsColorNear(ReadFramebufferPixelColor(rect.x - 3, rect.y + rect.height / 2, surface.height),
+                                                mirror.border.staticColor, 0.05f);
+                            glFinish();
+                        });
+                    }
+                    return shown;
+                };
+                const std::string name = "Static border " + std::to_string(number);
+                const bool visible = passthrough || outputAlpha > 0.0f || !hide;
+                Expect(!showsBorder(withoutContent.id()), name + ": expected none without a matched pixel.");
+                Expect(showsBorder(withContent.id()) == visible, name + ": expected it for a single matched pixel, unless the color hides it.");
+                Expect(!showsBorder(withoutContent.id()), name + ": expected it to go away again.");
+            }
+        }
+    }
+    CleanupGPUResources();
+    CleanupShaders();
+}
+
 void RunModeEyeZoomSlideZoomInTest(TestRunMode runMode = TestRunMode::Automated) {
     DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
     if (!g_hasModernGL) { std::cout << "SKIP (no GL 3.3+)" << std::endl; return; }
@@ -2261,7 +2424,7 @@ void RunGlCursorLoadKeepsTextureBindingTest(TestRunMode runMode = TestRunMode::A
     glBindTexture(GL_TEXTURE_2D, gameTexture.id());
     const std::filesystem::path cursorPath = root / "test.cur";
     WriteTestCursorFile(cursorPath);
-    const CursorTextures::CursorData* cursor = CursorTextures::LoadOrFindCursor(cursorPath.wstring(), IMAGE_CURSOR, 32);
+    const CursorTextures::CursorData* cursor = CursorTextures::LoadOrFindCursor(cursorPath.wstring(), false, 32);
     GLint bound = 0;
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
     const bool loaded = cursor && cursor->texture != 0;
@@ -2446,9 +2609,10 @@ void RunModeWindowOverlayRetriesMissingBuffersTest(TestRunMode runMode = TestRun
 
     // The state after there was not enough memory for the buffers.
     WindowOverlayCacheEntry entry;
-    entry.targetWindow.store(target);
-    entry.width = entry.writeBuffer->width = client.right;
-    entry.height = entry.writeBuffer->height = client.bottom;
+    entry.targetWindow.store(reinterpret_cast<platform::ForeignWindowId>(target));
+    entry.capturer = CreateWindowCapturerWithoutBufferForTest(client.right, client.bottom);
+    entry.writeBuffer->width = client.right;
+    entry.writeBuffer->height = client.bottom;
 
     Expect(CaptureWindowContent(entry, overlay) && entry.hasNewFrame.load() && entry.readyBuffer->pixelData,
            "The window should be captured again once there is enough memory.");
@@ -2488,13 +2652,16 @@ void RunModeWindowOverlayBusyTargetTest(TestRunMode runMode = TestRunMode::Autom
     ReconcileWindowOverlays(g_config);
     {
         std::lock_guard<std::mutex> lock(g_windowOverlayCacheMutex);
-        g_windowOverlayCache.at(overlay.name)->targetWindow.store(busyWindow.load());
+        g_windowOverlayCache.at(overlay.name)->targetWindow.store(reinterpret_cast<platform::ForeignWindowId>(busyWindow.load()));
     }
     FocusWindowOverlay(overlay.name);
 
+    const Win32Message wheelMessage{ nullptr, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), 0 };
+    InputEvent wheel;
+    wheel.type = InputEventType::Scroll;
+    wheel.native = &wheelMessage;
     const auto start = std::chrono::steady_clock::now();
-    const bool forwarded =
-        ForwardMouseToWindowOverlay(WM_MOUSEWHEEL, 10, 10, MAKEWPARAM(0, WHEEL_DELTA), kWindowWidth, kWindowHeight);
+    const bool forwarded = ForwardMouseToWindowOverlay(wheel, 10, 10, kWindowWidth, kWindowHeight);
     const auto wheelTime = std::chrono::steady_clock::now() - start;
     const bool respondingWhileBusy = IsWindowResponding(busyWindow.load());
     release.store(true);
@@ -2525,14 +2692,30 @@ void RunModeWindowOverlayForwardsKeysOnceTest(TestRunMode runMode = TestRunMode:
     ReconcileWindowOverlays(g_config);
     {
         std::lock_guard<std::mutex> lock(g_windowOverlayCacheMutex);
-        g_windowOverlayCache.at(overlay.name)->targetWindow.store(edit);
+        g_windowOverlayCache.at(overlay.name)->targetWindow.store(reinterpret_cast<platform::ForeignWindowId>(edit));
     }
     FocusWindowOverlay(overlay.name);
     SendMessageW(edit, EM_SETSEL, 6, 6);
 
     const LPARAM scanCode = static_cast<LPARAM>(MapVirtualKeyW(VK_BACK, MAPVK_VK_TO_VSC)) << 16;
-    ForwardKeyboardToWindowOverlay(WM_KEYDOWN, VK_BACK, 1 | scanCode);
-    ForwardKeyboardToWindowOverlay(WM_KEYUP, VK_BACK, 0xC0000001 | scanCode);
+    const auto forwardKey = [](InputEventType type, UINT uMsg, LPARAM lParam) {
+        const Win32Message native{ nullptr, uMsg, VK_BACK, lParam };
+        InputEvent event;
+        event.type = type;
+        event.key = event.rawKey = Key::Backspace;
+        event.native = &native;
+        ForwardKeyboardToWindowOverlay(event);
+    };
+    forwardKey(InputEventType::KeyDown, WM_KEYDOWN, 1 | scanCode);
+    forwardKey(InputEventType::KeyUp, WM_KEYUP, 0xC0000001 | scanCode);
+    InputEvent escape;
+    escape.rawKey = escape.key = Key::Escape;
+    escape.altContext = true;
+    const Win32Message harmless{ nullptr, WM_NULL, 0, 0 }; // A real Alt+Escape could switch windows.
+    escape.native = &harmless;
+    const bool altEscapeForwarded = ForwardKeyboardToWindowOverlay(escape) && IsWindowOverlayFocused();
+    escape.altContext = false;
+    const bool escapeEndsFocus = ForwardKeyboardToWindowOverlay(escape) && !IsWindowOverlayFocused();
     MSG message;
     while (PeekMessageW(&message, edit, 0, 0, PM_REMOVE)) {
         TranslateMessage(&message);
@@ -2544,6 +2727,7 @@ void RunModeWindowOverlayForwardsKeysOnceTest(TestRunMode runMode = TestRunMode:
     UnfocusWindowOverlay();
     CleanupWindowOverlayCache();
     DestroyWindow(edit);
+    Expect(altEscapeForwarded && escapeEndsFocus, "Only Escape without Alt should end the interaction.");
     Expect(std::wstring(text) == L"abcde", "One Backspace should delete one character, got: " + Narrow(text));
 }
 
@@ -2599,15 +2783,15 @@ void RunEditorCornerDragTest(TestRunMode runMode = TestRunMode::Automated) {
                     } else {
                         GetRelativeCoordsForImageWithViewport(anchor, x, y, w, h, 0, 0, 1000, 700, 1000, 700, left, top);
                     }
-                    return RECT{ left, top, left + w, top + h };
+                    return ScreenRect{ left, top, left + w, top + h };
                 };
-                auto fixedCorner = [&](const RECT& r) {
-                    return POINT{ (corner == 0 || corner == 2) ? r.right : r.left, corner < 2 ? r.bottom : r.top };
+                auto fixedCorner = [&](const ScreenRect& r) {
+                    return ScreenPoint{ (corner == 0 || corner == 2) ? r.right : r.left, corner < 2 ? r.bottom : r.top };
                 };
                 int x = 40, y = 30;
-                const POINT before = fixedCorner(place(x, y, 101, 60));
+                const ScreenPoint before = fixedCorner(place(x, y, 101, 60));
                 PinOverlayCorner(anchor, place(x, y, 150, 91), corner, before, x, y);
-                const POINT after = fixedCorner(place(x, y, 150, 91));
+                const ScreenPoint after = fixedCorner(place(x, y, 150, 91));
                 Expect(before.x == after.x && before.y == after.y,
                        std::string("Resizing should keep the opposite corner in place for ") + anchor + ".");
             }
@@ -2660,9 +2844,9 @@ void RunEditorMirrorDragTest(TestRunMode runMode = TestRunMode::Automated) {
 void RunEditorSelectionPanelPositionTest(TestRunMode runMode = TestRunMode::Automated) {
     (void)runMode;
     constexpr int kPanelW = 220, kPanelH = 120, kScreenW = 1000, kScreenH = 700;
-    const RECT overlays[] = { { 100, 100, 300, 200 }, { 700, 100, 950, 200 }, { 50, 100, 950, 200 }, { 50, 500, 950, 690 }, { 100, 650, 300, 690 } };
-    for (const RECT& overlay : overlays) {
-        const POINT pos = GetSelectionPanelPosition(overlay, kPanelW, kPanelH, kScreenW, kScreenH);
+    const ScreenRect overlays[] = { { 100, 100, 300, 200 }, { 700, 100, 950, 200 }, { 50, 100, 950, 200 }, { 50, 500, 950, 690 }, { 100, 650, 300, 690 } };
+    for (const ScreenRect& overlay : overlays) {
+        const ScreenPoint pos = GetSelectionPanelPosition(overlay, kPanelW, kPanelH, kScreenW, kScreenH);
         Expect(pos.x >= 0 && pos.y >= 0 && pos.x + kPanelW <= kScreenW && pos.y + kPanelH <= kScreenH,
                "The info panel of a selected overlay should stay on the screen.");
         Expect(pos.x >= overlay.right + 16 || pos.x + kPanelW <= overlay.left - 16 || pos.y >= overlay.bottom + 16 ||
@@ -2675,11 +2859,11 @@ void RunModeMirrorCaptureZoneResizeTest(TestRunMode runMode = TestRunMode::Autom
     (void)runMode;
     constexpr int kGameW = 1000, kGameH = 700;
     const char* anchors[] = { "topLeftViewport", "topRightViewport", "bottomLeftViewport", "bottomRightViewport", "centerViewport" };
-    const POINT drags[] = { { 15, 9 }, { -15, -9 }, { 500, 500 }, { -500, -500 } };
+    const ScreenPoint drags[] = { { 15, 9 }, { -15, -9 }, { 500, 500 }, { -500, -500 } };
 
     for (const char* anchor : anchors) {
         for (int corner = 0; corner < 4; ++corner) {
-            for (const POINT& drag : drags) {
+            for (const ScreenPoint& drag : drags) {
                 MirrorCaptureConfig zone;
                 zone.relativeTo = anchor;
                 zone.x = 40;
