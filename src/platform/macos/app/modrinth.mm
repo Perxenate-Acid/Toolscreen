@@ -1,5 +1,7 @@
 #include "modrinth.h"
 
+#include "install_script.h"
+
 #include <cstdio>
 #include <cstdlib>
 #include <optional>
@@ -88,11 +90,17 @@ NSString* FindDatabase(NSString* instance, NSString** error) {
     return nil;
 }
 
+// Also that of an installation on a PC
+NSRegularExpression* GetWrapperPattern() {
+    return [NSRegularExpression regularExpressionWithPattern:@"(^|\\s)(\"[^\"]*|'[^']*|[^\\s\"']*)/toolscreen-wrapper(\\.exe)?[\"']?(?=\\s|$)" options:0 error:nil];
+}
+
+bool HasWrapper(NSString* command) {
+    return command && [GetWrapperPattern() firstMatchInString:command options:0 range:NSMakeRange(0, command.length)];
+}
+
 NSString* RemoveWrapper(NSString* command) {
-    NSRegularExpression* const pattern = [NSRegularExpression regularExpressionWithPattern:@"(^|\\s)[\"']?[^\\s\"']*/toolscreen-wrapper[\"']?(?=\\s|$)"
-                                                                                   options:0
-                                                                                     error:nil];
-    NSString* const rest = [pattern stringByReplacingMatchesInString:command options:0 range:NSMakeRange(0, command.length) withTemplate:@""];
+    NSString* const rest = [GetWrapperPattern() stringByReplacingMatchesInString:command options:0 range:NSMakeRange(0, command.length) withTemplate:@""];
     return [rest stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
 }
 
@@ -102,40 +110,46 @@ NSString* ReadGeneralWrapper(Database& database) {
     return RemoveWrapper(database.Read("SELECT hook_wrapper FROM settings LIMIT 1", @[]) ?: @"");
 }
 
-// nil removes it.
-NSString* GetNewWrapper(NSString* current, NSString* general, NSString* wrapper) {
-    if (wrapper) {
-        NSString* const own = RemoveWrapper(current ?: general);
-        return own.length > 0 ? [NSString stringWithFormat:@"%@ %@", own, wrapper] : wrapper;
-    }
-    NSString* const own = RemoveWrapper(current ?: @"");
-    return own.length > 0 && ![own isEqualToString:general] ? own : nil;
+// Older versions for Windows started the installer before the game. The game does not start with that here.
+bool IsOldCommand(NSString* command) {
+    NSString* const pattern = @"(?i)(^|-jar\\s+)([\"']([^\"']*[/\\\\])?toolscreen[^/\\\\\"']*\\.(exe|jar)[\"']|([^\"'\\s]*[/\\\\])?toolscreen[^/\\\\\"'\\s]*\\.(exe|jar)(\\s|$))";
+    return command && [command rangeOfString:pattern options:NSRegularExpressionSearch].location != NSNotFound;
 }
 
+NSString* ReadWrapper(Database& database, NSString* name) {
+    if (!database.HasColumn("instances", "path")) { return database.Read("SELECT override_hook_wrapper FROM profiles WHERE path = ?1", @[ name ]); }
+    return database.Read("SELECT json_extract(json(o.overrides), '$.hooks.wrapper') FROM instance_launch_overrides o JOIN instances i ON i.id = o.instance_id "
+                         "WHERE i.path = ?1 AND json_type(o.overrides) = 'object'",
+                         @[ name ]);
+}
+
+// Also removes an old pre-launch command. Without a wrapper command, the one in the settings of the app applies. An empty one hides it.
 void ChangeInstance(Database& database, NSString* name, NSString* wrapper) {
-    NSString* const general = ReadGeneralWrapper(database);
     if (!database.HasColumn("instances", "path")) {
-        NSString* const current = database.Read("SELECT override_hook_wrapper FROM profiles WHERE path = ?1", @[ name ]);
-        if (NSString* const changed = GetNewWrapper(current, general, wrapper)) {
-            database.Write("UPDATE profiles SET override_hook_wrapper = ?2 WHERE path = ?1", @[ name, changed ]);
+        if (wrapper) {
+            database.Write("UPDATE profiles SET override_hook_wrapper = ?2 WHERE path = ?1", @[ name, wrapper ]);
         } else {
             database.Write("UPDATE profiles SET override_hook_wrapper = NULL WHERE path = ?1", @[ name ]);
+        }
+        if (database.HasColumn("profiles", "override_hook_pre_launch") &&
+            IsOldCommand(database.Read("SELECT override_hook_pre_launch FROM profiles WHERE path = ?1", @[ name ]))) {
+            database.Write("UPDATE profiles SET override_hook_pre_launch = NULL WHERE path = ?1", @[ name ]);
         }
         return;
     }
     // The column holds SQLite's binary form of JSON. All other settings in it stay.
     NSString* const id = database.Read("SELECT id FROM instances WHERE path = ?1", @[ name ]);
-    NSString* const settings =
+    NSString* settings =
         database.Read("SELECT json(overrides) FROM instance_launch_overrides WHERE instance_id = ?1 AND json_type(overrides) = 'object'", @[ id ?: @"" ]) ?: @"{}";
-    NSString* const current = database.Read("SELECT json_extract(?1, '$.hooks.wrapper')", @[ settings ]);
-    NSString* const changed = GetNewWrapper(current, general, wrapper);
-    if (!changed && !current) { return; }
+    const bool hasOldCommand = IsOldCommand(database.Read("SELECT json_extract(?1, '$.hooks.pre_launch')", @[ settings ]));
+    if (!wrapper && !hasOldCommand && !database.Read("SELECT json_extract(?1, '$.hooks.wrapper')", @[ settings ])) { return; }
+    if (hasOldCommand) { settings = database.Read("SELECT json_remove(?1, '$.hooks.pre_launch')", @[ settings ]) ?: settings; }
     NSString* result = nil;
-    if (changed) {
+    if (wrapper) {
         // The step in between is for "hooks": null.
         result = database.Read("SELECT json_set(CASE json_type(?1, '$.hooks') WHEN 'object' THEN ?1 ELSE json_set(?1, '$.hooks', json('{}')) END, "
                                "'$.hooks.wrapper', ?2)",
-                               @[ settings, changed ]);
+                               @[ settings, wrapper ]);
     } else {
         result = database.Read("SELECT CASE json_extract(json_remove(?1, '$.hooks.wrapper'), '$.hooks') WHEN '{}' THEN json_remove(?1, '$.hooks') "
                                "ELSE json_remove(?1, '$.hooks.wrapper') END",
@@ -145,6 +159,18 @@ void ChangeInstance(Database& database, NSString* name, NSString* wrapper) {
     database.Write("INSERT INTO instance_launch_overrides (instance_id, overrides) VALUES (?1, jsonb(?2)) "
                    "ON CONFLICT(instance_id) DO UPDATE SET overrides = excluded.overrides",
                    @[ id, result ]);
+}
+
+// Modrinth App does not start an instance with a wrapper command in its sandbox.
+bool IsSandboxed(Database& database, NSString* name) {
+    NSString* mode = nil;
+    if (database.HasColumn("instance_launch_overrides", "overrides")) {
+        mode = database.Read("SELECT json_extract(json(o.overrides), '$.sandbox.mode') FROM instance_launch_overrides o JOIN instances i ON i.id = o.instance_id "
+                             "WHERE i.path = ?1",
+                             @[ name ]);
+    }
+    if (!mode && database.HasColumn("settings", "sandbox")) { mode = database.Read("SELECT json_extract(json(sandbox), '$.mode') FROM settings LIMIT 1", @[]); }
+    return mode.length > 0 && ![mode isEqualToString:@"never"];
 }
 
 int Fail(NSString* error) {
@@ -164,10 +190,36 @@ int RunModrinthCommand(NSArray<NSString*>* arguments) {
         return path || !error ? 0 : Fail(error);
     }
     if (!path) { return Fail(error ?: @"No database has this instance."); }
-    if (arguments.count < 3) { return 64; }
-    Database database(path, true);
+    const bool isCheck = [arguments[0] isEqualToString:@"check"];
+    if (!isCheck && arguments.count < 3) { return 64; }
+    Database database(path, !isCheck);
     if (NSString* const name = FindName(database, instance.lastPathComponent)) {
-        ChangeInstance(database, name, [arguments[0] isEqualToString:@"on"] ? arguments[2] : nil);
+        if (![arguments[0] isEqualToString:@"off"] && IsSandboxed(database, name)) {
+            std::fputs("Error: Modrinth App runs this instance in a sandbox, and Toolscreen can\u2019t load there. Turn off sandboxing for this instance, then try again.\n",
+                       stderr);
+            return kModrinthSandbox;
+        }
+        if (isCheck) { return database.GetError() ? Fail(database.GetError()) : 0; }
+
+        // Ours replaces the wrapper command. The old one waits in a file, which has the same name on Windows.
+        NSString* const file = [instance stringByAppendingPathComponent:@"wrapper-command.before-toolscreen"];
+        NSString* const current = ReadWrapper(database, name);
+        NSString* own = current ? RemoveWrapper(current) : nil;
+        const bool isOurs = HasWrapper(current) && own.length == 0;
+        if ([arguments[0] isEqualToString:@"on"]) {
+            if (!isOurs && own) {
+                NSError* problem = nil;
+                if (![own writeToFile:file atomically:YES encoding:NSUTF8StringEncoding error:&problem]) { return Fail(problem.localizedDescription); }
+            } else if (!isOurs) {
+                [NSFileManager.defaultManager removeItemAtPath:file error:nil];
+            }
+            ChangeInstance(database, name, arguments[2]);
+        } else {
+            if (isOurs) { own = [NSString stringWithContentsOfFile:file encoding:NSUTF8StringEncoding error:nil]; }
+            const bool isGeneral = own.length > 0 && [own isEqualToString:ReadGeneralWrapper(database)]; // Older versions copied it.
+            ChangeInstance(database, name, !HasWrapper(current) ? current : isGeneral ? nil : own);
+            if (!database.GetError()) { [NSFileManager.defaultManager removeItemAtPath:file error:nil]; }
+        }
     }
     return database.GetError() ? Fail(database.GetError()) : 0;
 }
